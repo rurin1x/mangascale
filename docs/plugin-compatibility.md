@@ -78,6 +78,8 @@ From `docs/PLUGINS.en.md` and `src/lib/plugins/runtime.ts`:
   parse/replaceStack`.
 - Worker tier: `api.id`, `api.version`, `api.log`, `api.onDispose` and
   `pipeline.beforeRun(config) -> config`; no DOM, no storage, no editor objects.
+  The shipped host exposes everything except `onDispose`; the tested plugin does
+  not call it.
 
 ### Worker plugin host (implemented, optional)
 
@@ -99,7 +101,8 @@ worker with only:
 { id, version, log(...), pipeline: { beforeRun(fn) } }
 ```
 
-Activation has a 5 s limit and `beforeRun` 10 s. The only data crossing the
+`api.onDispose` is not exposed by this first host; the tested example does not
+use it. Activation has a 5 s limit and `beforeRun` 10 s. The only data crossing the
 boundary is the run config; the returned config is written back and imported by
 the editor. “Apply plugin…” runs the hook on the current preset immediately; the
 reference editor invokes it automatically just before a run. The native editor
