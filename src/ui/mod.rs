@@ -1609,14 +1609,49 @@ impl Workspace {
                 .items_center()
                 .justify_center()
                 .p(px(24.))
-                .text_sm()
-                .text_color(rgb(theme::DANGER))
-                .child(format!(
-                    "{} {} — {}",
-                    t.error_decode,
-                    error.path.display(),
-                    error.detail
-                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .w_full()
+                        .max_w(px(520.))
+                        .min_w(px(0.))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(theme::DANGER))
+                                .child(t.error_decode),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(theme::TEXT))
+                                .truncate()
+                                .child(
+                                    error
+                                        .path
+                                        .file_name()
+                                        .map(|name| name.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| error.path.display().to_string()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme::MUTED))
+                                .whitespace_normal()
+                                .child(error.detail.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme::MUTED))
+                                .truncate()
+                                .child(error.path.display().to_string()),
+                        ),
+                )
                 .into_any_element()
         } else if compare {
             let before = self.source_preview.clone();
