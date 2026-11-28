@@ -1,0 +1,567 @@
+//! Interface language: system detection, choice resolution and message
+//! tables. Messages stay data here; the rest of the UI asks for strings by
+//! field so a switch repaints every surface from one source.
+
+use crate::app::settings::LanguageChoice;
+use crate::inference::{OpenError, RuntimeError};
+use crate::pipeline::{Issue, RunError};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Locale {
+    En,
+    Ru,
+}
+
+impl Locale {
+    /// Match a BCP-47-ish tag by its primary subtag, case-insensitively.
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        let primary = tag.split(['-', '_']).next()?.to_ascii_lowercase();
+        match primary.as_str() {
+            "en" => Some(Locale::En),
+            "ru" => Some(Locale::Ru),
+            _ => None,
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Locale::En => "en",
+            Locale::Ru => "ru",
+        }
+    }
+}
+
+/// Choose the interface locale: an explicit override, otherwise the first
+/// supported language in the system's preferred list, otherwise English.
+pub fn resolve(choice: LanguageChoice, system_languages: &[String]) -> Locale {
+    match choice {
+        LanguageChoice::English => Locale::En,
+        LanguageChoice::Russian => Locale::Ru,
+        LanguageChoice::System => system_languages
+            .iter()
+            .find_map(|tag| Locale::from_tag(tag))
+            .unwrap_or(Locale::En),
+    }
+}
+
+#[cfg(windows)]
+pub fn system_languages() -> Vec<String> {
+    use windows_sys::Win32::Globalization::GetUserPreferredUILanguages;
+
+    // MUI_LANGUAGE_NAME: return BCP-47 names ("ru-RU"), not localized names.
+    const MUI_LANGUAGE_NAME: u32 = 0x8;
+    let mut count = 0u32;
+    let mut length = 0u32;
+    let ok = unsafe {
+        GetUserPreferredUILanguages(
+            MUI_LANGUAGE_NAME,
+            &mut count,
+            std::ptr::null_mut(),
+            &mut length,
+        )
+    };
+    if ok == 0 || length == 0 {
+        return fallback_languages();
+    }
+    let mut buffer = vec![0u16; length as usize];
+    let ok = unsafe {
+        GetUserPreferredUILanguages(
+            MUI_LANGUAGE_NAME,
+            &mut count,
+            buffer.as_mut_ptr(),
+            &mut length,
+        )
+    };
+    if ok == 0 {
+        return fallback_languages();
+    }
+    let languages: Vec<String> = buffer
+        .split(|unit| *unit == 0)
+        .filter(|part| !part.is_empty())
+        .map(String::from_utf16_lossy)
+        .collect();
+    if languages.is_empty() {
+        fallback_languages()
+    } else {
+        languages
+    }
+}
+
+#[cfg(not(windows))]
+pub fn system_languages() -> Vec<String> {
+    fallback_languages()
+}
+
+fn fallback_languages() -> Vec<String> {
+    for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(value) = std::env::var(key)
+            && !value.is_empty()
+        {
+            return vec![value];
+        }
+    }
+    Vec::new()
+}
+
+pub struct Strings {
+    pub app_title: &'static str,
+    pub app_kicker: &'static str,
+    pub pane_nodes: &'static str,
+    pub pane_preview: &'static str,
+    pub pane_inspector: &'static str,
+    pub tab_node: &'static str,
+    pub tab_settings: &'static str,
+    pub add_node: &'static str,
+    pub add_resize: &'static str,
+    pub add_upscale: &'static str,
+    pub add_output: &'static str,
+    pub node_source: &'static str,
+    pub node_resize: &'static str,
+    pub node_upscale: &'static str,
+    pub node_output: &'static str,
+    pub node_image: &'static str,
+    pub node_disabled: &'static str,
+    pub enabled: &'static str,
+    pub move_up: &'static str,
+    pub move_down: &'static str,
+    pub remove_node: &'static str,
+    pub select_node: &'static str,
+    pub source_file: &'static str,
+    pub choose_image: &'static str,
+    pub no_image: &'static str,
+    pub image_size: &'static str,
+    pub resize_percent: &'static str,
+    pub percent: &'static str,
+    pub model: &'static str,
+    pub choose_model: &'static str,
+    pub models_found: &'static str,
+    pub no_models: &'static str,
+    pub tiling: &'static str,
+    pub tiling_exact: &'static str,
+    pub tiling_max: &'static str,
+    pub tile_size: &'static str,
+    pub model_scale_hint: &'static str,
+    pub output_file: &'static str,
+    pub choose_output: &'static str,
+    pub output_format: &'static str,
+    pub format_png: &'static str,
+    pub format_jpeg: &'static str,
+    pub run: &'static str,
+    pub cancel: &'static str,
+    pub cancelling: &'static str,
+    pub save_result: &'static str,
+    pub open_result: &'static str,
+    pub preview_source: &'static str,
+    pub preview_result: &'static str,
+    pub preview_empty: &'static str,
+    pub preview_pending: &'static str,
+    pub ready: &'static str,
+    pub loading_model: &'static str,
+    pub reading_image: &'static str,
+    pub resizing: &'static str,
+    pub upscaling: &'static str,
+    pub writing: &'static str,
+    pub tiles: &'static str,
+    pub elapsed: &'static str,
+    pub done: &'static str,
+    pub failed: &'static str,
+    pub cancelled: &'static str,
+    pub settings: &'static str,
+    pub refresh: &'static str,
+    pub settings_save_failed: &'static str,
+    pub language: &'static str,
+    pub language_system: &'static str,
+    pub language_english: &'static str,
+    pub language_russian: &'static str,
+    pub device: &'static str,
+    pub device_auto: &'static str,
+    pub device_nvidia: &'static str,
+    pub device_cpu: &'static str,
+    pub runtime: &'static str,
+    pub runtime_ready: &'static str,
+    pub runtime_missing: &'static str,
+    pub runtime_hint: &'static str,
+    pub cuda_files: &'static str,
+    pub cuda_files_missing: &'static str,
+    pub issues_title: &'static str,
+    pub status_ready: &'static str,
+    pub output_saved: &'static str,
+    pub pick_image: &'static str,
+    pub pick_model: &'static str,
+    pub pick_output: &'static str,
+    pub pick_result: &'static str,
+    pub save_failed: &'static str,
+    pub save_done: &'static str,
+    pub unknown_model: &'static str,
+    pub license: &'static str,
+    pub no_selection_hint: &'static str,
+    pub issue_no_source: &'static str,
+    pub issue_no_source_file: &'static str,
+    pub issue_source_missing: &'static str,
+    pub issue_no_output: &'static str,
+    pub issue_no_output_path: &'static str,
+    pub issue_missing_model: &'static str,
+    pub issue_model_missing: &'static str,
+    pub issue_model_not_onnx: &'static str,
+    pub issue_invalid_resize: &'static str,
+    pub error_cancelled: &'static str,
+    pub error_decode: &'static str,
+    pub error_backend: &'static str,
+    pub error_encode: &'static str,
+    pub error_io: &'static str,
+    pub error_too_large: &'static str,
+    pub error_runtime: &'static str,
+    pub error_missing_model_file: &'static str,
+    pub error_channels: &'static str,
+    pub error_session_nvidia: &'static str,
+    pub error_session_auto: &'static str,
+    pub error_session_cpu: &'static str,
+    pub error_metadata: &'static str,
+}
+
+pub const EN: Strings = Strings {
+    app_title: "MangaScale",
+    app_kicker: "Native image upscaling",
+    pane_nodes: "Nodes",
+    pane_preview: "Preview",
+    pane_inspector: "Inspector",
+    tab_node: "Node",
+    tab_settings: "Settings",
+    add_node: "Add node",
+    add_resize: "Resize",
+    add_upscale: "Upscale",
+    add_output: "Output",
+    node_source: "Image",
+    node_resize: "Resize",
+    node_upscale: "Upscale",
+    node_output: "Output",
+    node_image: "Image",
+    node_disabled: "Off",
+    enabled: "Enabled",
+    move_up: "Move up",
+    move_down: "Move down",
+    remove_node: "Remove node",
+    select_node: "Select a node to edit it.",
+    source_file: "Image file",
+    choose_image: "Choose image…",
+    no_image: "No image selected",
+    image_size: "Size",
+    resize_percent: "Scale",
+    percent: "%",
+    model: "ONNX model",
+    choose_model: "Choose model…",
+    models_found: "models found",
+    no_models: "No models found",
+    tiling: "Tiling",
+    tiling_exact: "Exact",
+    tiling_max: "Whole image",
+    tile_size: "Tile size",
+    model_scale_hint: "The model sets the upscale factor.",
+    output_file: "Save to",
+    choose_output: "Choose output…",
+    output_format: "Format",
+    format_png: "PNG",
+    format_jpeg: "JPEG",
+    run: "Run",
+    cancel: "Cancel",
+    cancelling: "Cancelling…",
+    save_result: "Save result…",
+    open_result: "Open result",
+    preview_source: "Source",
+    preview_result: "Result",
+    preview_empty: "Choose an image to begin.",
+    preview_pending: "The result appears here after a run.",
+    ready: "Ready",
+    loading_model: "Loading model…",
+    reading_image: "Reading image…",
+    resizing: "Resizing…",
+    upscaling: "Upscaling…",
+    writing: "Saving…",
+    tiles: "Tiles",
+    elapsed: "Elapsed",
+    done: "Done",
+    failed: "Failed",
+    cancelled: "Cancelled",
+    settings: "Settings",
+    refresh: "Refresh",
+    settings_save_failed: "Could not save settings:",
+    language: "Language",
+    language_system: "System",
+    language_english: "English",
+    language_russian: "Русский",
+    device: "Device",
+    device_auto: "Automatic",
+    device_nvidia: "NVIDIA CUDA",
+    device_cpu: "CPU",
+    runtime: "ONNX Runtime",
+    runtime_ready: "ready",
+    runtime_missing: "not found",
+    runtime_hint: "Put onnxruntime.dll in runtime/ next to MangaScale.",
+    cuda_files: "CUDA libraries present",
+    cuda_files_missing: "CUDA libraries missing",
+    issues_title: "Before running",
+    status_ready: "Ready",
+    output_saved: "Saved",
+    pick_image: "Choose an image",
+    pick_model: "Choose an ONNX model",
+    pick_output: "Choose where to save",
+    pick_result: "Save result as",
+    save_failed: "Could not save: ",
+    save_done: "Result saved",
+    unknown_model: "No model selected",
+    license: "License",
+    no_selection_hint: "Select a node on the left to edit its settings.",
+    issue_no_source: "Add an image node.",
+    issue_no_source_file: "Choose an image file.",
+    issue_source_missing: "The image file does not exist.",
+    issue_no_output: "Add an output node.",
+    issue_no_output_path: "Choose where to save the result.",
+    issue_missing_model: "Choose an ONNX model.",
+    issue_model_missing: "The model file does not exist.",
+    issue_model_not_onnx: "The model must be an .onnx file.",
+    issue_invalid_resize: "The scale must be between 10% and 800%.",
+    error_cancelled: "Cancelled.",
+    error_decode: "Could not read the image.",
+    error_backend: "The model failed.",
+    error_encode: "Could not write the result.",
+    error_io: "File error.",
+    error_too_large: "The result is too large for this build.",
+    error_runtime: "ONNX Runtime is unavailable.",
+    error_missing_model_file: "The model file is missing.",
+    error_channels: "Only 3-channel models are supported.",
+    error_session_nvidia: "NVIDIA CUDA could not run this model.",
+    error_session_auto: "The model session could not start.",
+    error_session_cpu: "The CPU session could not start.",
+    error_metadata: "The model metadata could not be read.",
+};
+
+pub const RU: Strings = Strings {
+    app_title: "MangaScale",
+    app_kicker: "Нативное увеличение изображений",
+    pane_nodes: "Ноды",
+    pane_preview: "Просмотр",
+    pane_inspector: "Инспектор",
+    tab_node: "Нода",
+    tab_settings: "Настройки",
+    add_node: "Добавить ноду",
+    add_resize: "Ресайз",
+    add_upscale: "Апскейл",
+    add_output: "Запись",
+    node_source: "Изображение",
+    node_resize: "Ресайз",
+    node_upscale: "Апскейл",
+    node_output: "Запись",
+    node_image: "Изображение",
+    node_disabled: "Выкл.",
+    enabled: "Включена",
+    move_up: "Выше",
+    move_down: "Ниже",
+    remove_node: "Удалить ноду",
+    select_node: "Выберите ноду, чтобы её настроить.",
+    source_file: "Файл изображения",
+    choose_image: "Выбрать изображение…",
+    no_image: "Изображение не выбрано",
+    image_size: "Размер",
+    resize_percent: "Масштаб",
+    percent: "%",
+    model: "Модель ONNX",
+    choose_model: "Выбрать модель…",
+    models_found: "моделей найдено",
+    no_models: "Моделей нет",
+    tiling: "Тайлинг",
+    tiling_exact: "Плитка",
+    tiling_max: "Целиком",
+    tile_size: "Размер плитки",
+    model_scale_hint: "Кратность задаёт модель.",
+    output_file: "Сохранить в",
+    choose_output: "Выбрать путь…",
+    output_format: "Формат",
+    format_png: "PNG",
+    format_jpeg: "JPEG",
+    run: "Запуск",
+    cancel: "Отмена",
+    cancelling: "Отмена…",
+    save_result: "Сохранить результат…",
+    open_result: "Открыть результат",
+    preview_source: "Исходник",
+    preview_result: "Результат",
+    preview_empty: "Выберите изображение, чтобы начать.",
+    preview_pending: "Результат появится здесь после запуска.",
+    ready: "Готово к запуску",
+    loading_model: "Загрузка модели…",
+    reading_image: "Чтение изображения…",
+    resizing: "Ресайз…",
+    upscaling: "Апскейл…",
+    writing: "Сохранение…",
+    tiles: "Плитки",
+    elapsed: "Время",
+    done: "Готово",
+    failed: "Ошибка",
+    cancelled: "Отменено",
+    settings: "Настройки",
+    refresh: "Обновить",
+    settings_save_failed: "Не удалось сохранить настройки:",
+    language: "Язык",
+    language_system: "Система",
+    language_english: "English",
+    language_russian: "Русский",
+    device: "Устройство",
+    device_auto: "Авто",
+    device_nvidia: "NVIDIA CUDA",
+    device_cpu: "CPU",
+    runtime: "ONNX Runtime",
+    runtime_ready: "готов",
+    runtime_missing: "не найден",
+    runtime_hint: "Положите onnxruntime.dll в runtime/ рядом с MangaScale.",
+    cuda_files: "Библиотеки CUDA на месте",
+    cuda_files_missing: "Библиотек CUDA нет",
+    issues_title: "Перед запуском",
+    status_ready: "Готово",
+    output_saved: "Сохранено",
+    pick_image: "Выбор изображения",
+    pick_model: "Выбор модели ONNX",
+    pick_output: "Куда сохранить",
+    pick_result: "Сохранить результат как",
+    save_failed: "Не удалось сохранить: ",
+    save_done: "Результат сохранён",
+    unknown_model: "Модель не выбрана",
+    license: "Лицензия",
+    no_selection_hint: "Выберите ноду слева, чтобы изменить её настройки.",
+    issue_no_source: "Добавьте ноду изображения.",
+    issue_no_source_file: "Выберите файл изображения.",
+    issue_source_missing: "Файл изображения не существует.",
+    issue_no_output: "Добавьте ноду записи.",
+    issue_no_output_path: "Выберите, куда сохранить результат.",
+    issue_missing_model: "Выберите модель ONNX.",
+    issue_model_missing: "Файл модели не существует.",
+    issue_model_not_onnx: "Модель должна быть файлом .onnx.",
+    issue_invalid_resize: "Масштаб должен быть от 10% до 800%.",
+    error_cancelled: "Отменено.",
+    error_decode: "Не удалось прочитать изображение.",
+    error_backend: "Модель не отработала.",
+    error_encode: "Не удалось записать результат.",
+    error_io: "Ошибка файла.",
+    error_too_large: "Результат слишком велик для этой сборки.",
+    error_runtime: "ONNX Runtime недоступен.",
+    error_missing_model_file: "Файл модели отсутствует.",
+    error_channels: "Поддерживаются только 3-канальные модели.",
+    error_session_nvidia: "NVIDIA CUDA не смогла запустить эту модель.",
+    error_session_auto: "Сессия модели не запустилась.",
+    error_session_cpu: "Сессия на CPU не запустилась.",
+    error_metadata: "Не удалось прочитать метаданные модели.",
+};
+
+pub fn strings(locale: Locale) -> &'static Strings {
+    match locale {
+        Locale::En => &EN,
+        Locale::Ru => &RU,
+    }
+}
+
+pub fn issue_text(locale: Locale, issue: &Issue) -> String {
+    let text = strings(locale);
+    match issue {
+        Issue::NoSourceNode => text.issue_no_source.to_string(),
+        Issue::NoSourceFile => text.issue_no_source_file.to_string(),
+        Issue::SourceNotFound(path) => format!("{} {}", text.issue_source_missing, path.display()),
+        Issue::NoOutputNode => text.issue_no_output.to_string(),
+        Issue::NoOutputPath => text.issue_no_output_path.to_string(),
+        Issue::MissingModel => text.issue_missing_model.to_string(),
+        Issue::ModelNotFound(path) => format!("{} {}", text.issue_model_missing, path.display()),
+        Issue::ModelNotOnnx(path) => format!("{} {}", text.issue_model_not_onnx, path.display()),
+        Issue::InvalidResize(_) => text.issue_invalid_resize.to_string(),
+    }
+}
+
+pub fn run_error_text(locale: Locale, error: &RunError) -> String {
+    let text = strings(locale);
+    match error {
+        RunError::Cancelled => text.error_cancelled.to_string(),
+        RunError::Invalid(issues) => issues
+            .iter()
+            .map(|issue| issue_text(locale, issue))
+            .collect::<Vec<_>>()
+            .join(" "),
+        RunError::Decode { path, detail } => {
+            format!("{} {} — {detail}", text.error_decode, path.display())
+        }
+        RunError::Backend { detail } => format!("{} {detail}", text.error_backend),
+        RunError::Encode { path, detail } => {
+            format!("{} {} — {detail}", text.error_encode, path.display())
+        }
+        RunError::Io { path, detail } => {
+            format!("{} {} — {detail}", text.error_io, path.display())
+        }
+        RunError::OutputTooLarge { width, height } => {
+            format!("{} {width}×{height}", text.error_too_large)
+        }
+    }
+}
+
+pub fn open_error_text(locale: Locale, error: &OpenError) -> String {
+    let text = strings(locale);
+    match error {
+        OpenError::Runtime(RuntimeError::MissingDll(path)) => {
+            format!(
+                "{} {} — {}",
+                text.error_runtime,
+                path.display(),
+                text.runtime_hint
+            )
+        }
+        OpenError::Runtime(RuntimeError::Load(detail)) => {
+            format!("{} {detail}", text.error_runtime)
+        }
+        OpenError::MissingFile(path) => {
+            format!("{} {}", text.error_missing_model_file, path.display())
+        }
+        OpenError::UnsupportedChannels(channels) => {
+            format!("{} ({channels})", text.error_channels)
+        }
+        OpenError::Session { device, detail } => {
+            let lead = match device {
+                crate::inference::DeviceChoice::Nvidia => text.error_session_nvidia,
+                crate::inference::DeviceChoice::Cpu => text.error_session_cpu,
+                crate::inference::DeviceChoice::Auto => text.error_session_auto,
+            };
+            format!("{lead} {detail}")
+        }
+        OpenError::Metadata(detail) => format!("{} {detail}", text.error_metadata),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_primary_language_tags() {
+        assert_eq!(Locale::from_tag("ru-RU"), Some(Locale::Ru));
+        assert_eq!(Locale::from_tag("EN_us"), Some(Locale::En));
+        assert_eq!(Locale::from_tag("de-DE"), None);
+        assert_eq!(Locale::from_tag(""), None);
+    }
+
+    #[test]
+    fn system_choice_uses_first_supported_language() {
+        let languages = vec![
+            "de-DE".to_string(),
+            "ru-RU".to_string(),
+            "en-US".to_string(),
+        ];
+        assert_eq!(resolve(LanguageChoice::System, &languages), Locale::Ru);
+        assert_eq!(resolve(LanguageChoice::System, &[]), Locale::En);
+        assert_eq!(resolve(LanguageChoice::English, &languages), Locale::En);
+        assert_eq!(
+            resolve(LanguageChoice::Russian, &["en-US".to_string()]),
+            Locale::Ru
+        );
+    }
+
+    #[test]
+    fn both_tables_have_the_same_shape() {
+        // A Russian switch must not leave an English sentence behind.
+        assert_eq!(RU.app_title, EN.app_title);
+        assert!(!RU.run.is_empty() && !EN.run.is_empty());
+    }
+}
