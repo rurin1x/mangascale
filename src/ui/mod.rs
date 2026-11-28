@@ -1573,7 +1573,7 @@ impl Workspace {
                     .border_color(rgb(theme::BORDER))
                     .text_xs()
                     .text_color(rgb(theme::MUTED))
-                    .child("F5 · Ctrl+O · ↑↓"),
+                    .child("Tab/Enter · F5 · ↑↓"),
             )
     }
 
@@ -3333,6 +3333,8 @@ impl Workspace {
                     .when_some(detail, |this, detail| {
                         this.child(
                             div()
+                                .w_full()
+                                .min_w(px(0.))
                                 .text_xs()
                                 .text_color(rgb(theme::MUTED))
                                 .truncate()
