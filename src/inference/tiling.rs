@@ -85,7 +85,6 @@ pub struct TileBlender {
     axis: Axis,
     data: Vec<f32>,
     offset: u32,
-    last_end_overlap: u32,
 }
 
 impl TileBlender {
@@ -97,7 +96,6 @@ impl TileBlender {
             axis,
             data: vec![0.0; (width as usize) * (height as usize) * (channels as usize)],
             offset: 0,
-            last_end_overlap: 0,
         }
     }
 
@@ -127,32 +125,19 @@ impl TileBlender {
             "overlap required after the first tile"
         );
 
-        // The previous tile may have ended before this one starts; use only
-        // the overlap that exists and drop the extra leading pixels.
-        let mut start = start;
-        let mut skip = 0;
-        if self.offset != 0 && self.last_end_overlap < start {
-            skip = start - self.last_end_overlap;
-            start = self.last_end_overlap;
-        }
-
-        let tile_stride = match self.axis {
-            Axis::X => tile_w,
-            Axis::Y => tile_w,
-        };
         let source_pixel = |x: u32, y: u32| -> usize {
-            ((y as usize) * (tile_stride as usize) + (x as usize)) * channels
+            ((y as usize) * (tile_w as usize) + (x as usize)) * channels
         };
 
         // Copy the non-overlapping middle: destination
-        // [offset + start, offset + extent - skip - start), source
-        // [skip + 2 * start, extent).
-        let copy_len = extent - skip - 2 * start;
+        // [offset + start, offset + extent - start), source
+        // [2 * start, extent).
+        let copy_len = extent - 2 * start;
         match self.axis {
             Axis::X => {
                 for row in 0..self.height {
                     for column in 0..copy_len {
-                        let source_x = skip + 2 * start + column;
+                        let source_x = 2 * start + column;
                         let target = self.pixel(self.offset + start + column, row);
                         let source = source_pixel(source_x, row);
                         self.data[target..target + channels]
@@ -162,7 +147,7 @@ impl TileBlender {
             }
             Axis::Y => {
                 for row in 0..copy_len {
-                    let source_y = skip + 2 * start + row;
+                    let source_y = 2 * start + row;
                     let target = self.pixel(0, self.offset + start + row);
                     let source = source_pixel(0, source_y);
                     let length = (self.width as usize) * channels;
@@ -181,7 +166,7 @@ impl TileBlender {
                     Axis::X => {
                         for row in 0..self.height {
                             let target = self.pixel(self.offset - start + index, row);
-                            let source = source_pixel(skip + index, row);
+                            let source = source_pixel(index, row);
                             for channel in 0..channels {
                                 self.data[target + channel] = self.data[target + channel]
                                     * (1.0 - weight)
@@ -191,7 +176,7 @@ impl TileBlender {
                     }
                     Axis::Y => {
                         let target = self.pixel(0, self.offset - start + index);
-                        let source = source_pixel(0, skip + index);
+                        let source = source_pixel(0, index);
                         let length = (self.width as usize) * channels;
                         for offset in 0..length {
                             self.data[target + offset] = self.data[target + offset]
@@ -203,8 +188,7 @@ impl TileBlender {
             }
         }
 
-        self.offset += extent - skip - start - end;
-        self.last_end_overlap = end;
+        self.offset += extent - start - end;
     }
 
     pub fn canvas_extent(&self) -> u32 {
@@ -295,6 +279,46 @@ mod tests {
         assert_eq!(&data[99 * 3..], &[201.0, 202.0, 203.0]);
         // Column 0 is the untouched start of the first tile.
         assert_eq!(&data[0..3], &[0.0, 1.0, 2.0]);
+    }
+
+    #[test]
+    fn blend_uses_the_half_sine_ramp() {
+        let mut blender = TileBlender::new(100, 1, 1, Axis::X);
+        let first = vec![0.0f32; 96];
+        let second = vec![1.0f32; 68];
+        blender.add_tile(&first, 96, 1, 0, 32);
+        blender.add_tile(&second, 68, 1, 32, 0);
+        let data = blender.into_data();
+        let weights = blend_weights(64);
+        for (index, weight) in weights.iter().enumerate() {
+            assert!(
+                (data[32 + index] - weight).abs() < 1e-6,
+                "column {} is {}, expected {weight}",
+                32 + index,
+                data[32 + index]
+            );
+        }
+        assert_eq!(data[96], 1.0);
+    }
+
+    #[test]
+    fn a_short_final_tile_covers_the_last_pixel() {
+        let segments = split_into_segments(257, 128, OVERLAP);
+        let mut blender = TileBlender::new(257, 1, 1, Axis::X);
+        for segment in &segments {
+            let start = segment.start - segment.start_padding;
+            let end = segment.end + segment.end_padding;
+            let tile = vec![0.5f32; (end - start) as usize];
+            blender.add_tile(
+                &tile,
+                end - start,
+                1,
+                segment.start_padding,
+                segment.end_padding,
+            );
+        }
+        let data = blender.into_data();
+        assert!(data.iter().all(|value| (value - 0.5).abs() < 1e-6));
     }
 
     #[test]

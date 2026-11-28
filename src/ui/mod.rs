@@ -124,6 +124,7 @@ enum Notice {
     PresetFailed(crate::pipeline::preset::PresetError),
     Plugin { name: String, host: HostRequirement },
     PluginFailed(ManifestError),
+    FileTooLarge(PathBuf),
 }
 
 struct Workspace {
@@ -209,7 +210,11 @@ impl Workspace {
         self.state.source_error = None;
         cx.notify();
         let decode_path = path.clone();
-        let task = cx.background_spawn(async move { app::decode_image(&decode_path) });
+        let task = cx.background_spawn(async move {
+            let image = app::decode_image(&decode_path)?;
+            let preview = app::preview(&image);
+            Ok::<_, app::ImageError>((image, preview))
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |workspace, cx| {
@@ -220,9 +225,9 @@ impl Workspace {
                 }
                 workspace.loading_image = false;
                 match result {
-                    Ok(image) => {
+                    Ok((image, preview)) => {
                         workspace.state.set_source(path, image);
-                        workspace.refresh_source_preview();
+                        workspace.source_preview = Some(render_image(&preview));
                         workspace.preview_tab = PreviewTab::Source;
                     }
                     Err(error) => workspace.state.source_error = Some(error),
@@ -232,14 +237,6 @@ impl Workspace {
             .ok();
         })
         .detach();
-    }
-
-    fn refresh_source_preview(&mut self) {
-        self.source_preview = self
-            .state
-            .source
-            .as_ref()
-            .map(|image| render_image(&app::downscale(image, 1600)));
     }
 
     fn refresh_result_preview(&mut self) {
@@ -290,6 +287,8 @@ impl Workspace {
         if self.state.running.is_some() {
             return;
         }
+        // The DLL may have appeared after startup; a run retries the lookup.
+        self.runtime = inference::runtime_status();
         match self.state.job_request() {
             Ok(request) => {
                 let job = app::start_job(request);
@@ -340,6 +339,7 @@ impl Workspace {
 
     fn drain_job_events(&mut self) {
         let mut finished = false;
+        let mut disconnected = false;
         let mut events = Vec::new();
         if let Some(job) = self.state.job.as_ref() {
             loop {
@@ -347,7 +347,7 @@ impl Workspace {
                     Ok(event) => events.push(event),
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
-                        finished = true;
+                        disconnected = true;
                         break;
                     }
                 }
@@ -355,6 +355,10 @@ impl Workspace {
         }
         for event in events {
             finished |= self.state.apply_event(event);
+        }
+        if disconnected {
+            self.state.fail_run_thread();
+            finished = true;
         }
         if finished {
             self.state.job = None;
@@ -435,6 +439,12 @@ impl Workspace {
         let Some(path) = pick_preset_file(title) else {
             return;
         };
+        const MAX_PRESET_BYTES: u64 = 4 * 1024 * 1024;
+        if std::fs::metadata(&path).map(|data| data.len()).unwrap_or(0) > MAX_PRESET_BYTES {
+            self.notice = Some(Notice::FileTooLarge(path));
+            cx.notify();
+            return;
+        }
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
             Err(error) => {
@@ -462,7 +472,7 @@ impl Workspace {
                     {
                         self.load_source(source, cx);
                     }
-                    _ => self.refresh_source_preview(),
+                    _ => {}
                 }
             }
             Err(error) => self.notice = Some(Notice::PresetFailed(error)),
@@ -475,6 +485,12 @@ impl Workspace {
         let Some(path) = pick_plugin_manifest(title) else {
             return;
         };
+        let size = std::fs::metadata(&path).map(|data| data.len()).unwrap_or(0);
+        if size > compat::MAX_MANIFEST_BYTES as u64 {
+            self.notice = Some(Notice::PluginFailed(ManifestError::TooLarge(size as usize)));
+            cx.notify();
+            return;
+        }
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
             Err(error) => {
@@ -961,24 +977,14 @@ impl Workspace {
         };
 
         let loading = self.loading_image;
-        let source_error = self.state.source_error.clone();
-        let body: AnyElement = if let Some(image) = preview {
-            div()
-                .size_full()
-                .p(px(10.))
-                .child(img(image).size_full())
-                .into_any_element()
-        } else if loading {
-            div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_sm()
-                .text_color(rgb(theme::MUTED))
-                .child(t.reading_image)
-                .into_any_element()
-        } else if let Some(error) = source_error {
+        // A decode failure must replace a previously shown page, not hide
+        // behind it; the result tab keeps showing its own result.
+        let source_error = if source_active {
+            self.state.source_error.clone()
+        } else {
+            None
+        };
+        let body: AnyElement = if let Some(error) = source_error {
             div()
                 .size_full()
                 .flex()
@@ -993,6 +999,22 @@ impl Workspace {
                     error.path.display(),
                     error.detail
                 ))
+                .into_any_element()
+        } else if let Some(image) = preview {
+            div()
+                .size_full()
+                .p(px(10.))
+                .child(img(image).size_full())
+                .into_any_element()
+        } else if loading {
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(rgb(theme::MUTED))
+                .child(t.reading_image)
                 .into_any_element()
         } else {
             div()
@@ -1032,7 +1054,7 @@ impl Workspace {
                     .border_b_1()
                     .border_color(rgb(theme::BORDER))
                     .child(
-                        self.segment("preview-source", t.preview_source, source_active)
+                        self.segment(t.preview_source, source_active)
                             .id("preview-source")
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -1041,7 +1063,7 @@ impl Workspace {
                             })),
                     )
                     .child(
-                        self.segment("preview-result", t.preview_result, !source_active)
+                        self.segment(t.preview_result, !source_active)
                             .id("preview-result")
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -1242,8 +1264,13 @@ impl Workspace {
                         )
                     })
                     .when(running.is_some(), |this| {
+                        let label = if running.as_ref().is_some_and(app::Running::cancelled) {
+                            t.cancelling
+                        } else {
+                            t.cancel
+                        };
                         this.child(
-                            button(t.cancel, false, true)
+                            button(label, false, true)
                                 .id("cancel-run")
                                 .hover(|style| style.border_color(rgb(theme::DANGER)))
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -1265,16 +1292,13 @@ impl Workspace {
     }
 
     fn failure_text(&self) -> Option<String> {
-        let t = self.strings();
         match self.state.failure.as_ref()? {
             Failure::Open(error) => Some(i18n::open_error_text(self.locale, error)),
             Failure::Run(error) => Some(i18n::run_error_text(self.locale, error)),
-            Failure::Save(detail) => Some(format!("{} {detail}", t.save_failed)),
         }
     }
 
-    fn segment(&self, id: &'static str, label: &'static str, active: bool) -> gpui::Div {
-        let _ = id;
+    fn segment(&self, label: &'static str, active: bool) -> gpui::Div {
         div()
             .px(px(9.))
             .py(px(4.))
@@ -1327,7 +1351,7 @@ impl Workspace {
                     .border_b_1()
                     .border_color(rgb(theme::BORDER))
                     .child(
-                        self.segment("tab-node", t.tab_node, node_tab)
+                        self.segment(t.tab_node, node_tab)
                             .id("inspector-node")
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -1336,7 +1360,7 @@ impl Workspace {
                             })),
                     )
                     .child(
-                        self.segment("tab-settings", t.tab_settings, !node_tab)
+                        self.segment(t.tab_settings, !node_tab)
                             .id("inspector-settings")
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -1652,7 +1676,7 @@ impl Workspace {
                             .flex()
                             .gap(px(6.))
                             .child(
-                                self.segment("tiler-exact", t.tiling_exact, tiler == Tiler::Exact)
+                                self.segment(t.tiling_exact, tiler == Tiler::Exact)
                                     .id("tiler-exact")
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1661,7 +1685,7 @@ impl Workspace {
                                     })),
                             )
                             .child(
-                                self.segment("tiler-max", t.tiling_max, tiler == Tiler::Max)
+                                self.segment(t.tiling_max, tiler == Tiler::Max)
                                     .id("tiler-max")
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1763,34 +1787,22 @@ impl Workspace {
                             .flex()
                             .gap(px(6.))
                             .child(
-                                self.segment(
-                                    "format-png",
-                                    t.format_png,
-                                    format == OutputFormat::Png,
-                                )
-                                .id("format-png")
-                                .cursor_pointer()
-                                .on_click(cx.listener(
-                                    |this, _: &ClickEvent, _, cx| {
+                                self.segment(t.format_png, format == OutputFormat::Png)
+                                    .id("format-png")
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.state.set_output_format(OutputFormat::Png);
                                         cx.notify();
-                                    },
-                                )),
+                                    })),
                             )
                             .child(
-                                self.segment(
-                                    "format-jpeg",
-                                    t.format_jpeg,
-                                    format == OutputFormat::Jpeg,
-                                )
-                                .id("format-jpeg")
-                                .cursor_pointer()
-                                .on_click(cx.listener(
-                                    |this, _: &ClickEvent, _, cx| {
+                                self.segment(t.format_jpeg, format == OutputFormat::Jpeg)
+                                    .id("format-jpeg")
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.state.set_output_format(OutputFormat::Jpeg);
                                         cx.notify();
-                                    },
-                                )),
+                                    })),
                             ),
                     );
             }
@@ -1824,49 +1836,31 @@ impl Workspace {
                     .flex()
                     .gap(px(6.))
                     .child(
-                        self.segment(
-                            "lang-system",
-                            t.language_system,
-                            language == LanguageChoice::System,
-                        )
-                        .id("lang-system")
-                        .cursor_pointer()
-                        .on_click(cx.listener(
-                            |this, _: &ClickEvent, _, cx| {
+                        self.segment(t.language_system, language == LanguageChoice::System)
+                            .id("lang-system")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.set_language(LanguageChoice::System);
                                 cx.notify();
-                            },
-                        )),
+                            })),
                     )
                     .child(
-                        self.segment(
-                            "lang-en",
-                            t.language_english,
-                            language == LanguageChoice::English,
-                        )
-                        .id("lang-en")
-                        .cursor_pointer()
-                        .on_click(cx.listener(
-                            |this, _: &ClickEvent, _, cx| {
+                        self.segment(t.language_english, language == LanguageChoice::English)
+                            .id("lang-en")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.set_language(LanguageChoice::English);
                                 cx.notify();
-                            },
-                        )),
+                            })),
                     )
                     .child(
-                        self.segment(
-                            "lang-ru",
-                            t.language_russian,
-                            language == LanguageChoice::Russian,
-                        )
-                        .id("lang-ru")
-                        .cursor_pointer()
-                        .on_click(cx.listener(
-                            |this, _: &ClickEvent, _, cx| {
+                        self.segment(t.language_russian, language == LanguageChoice::Russian)
+                            .id("lang-ru")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.set_language(LanguageChoice::Russian);
                                 cx.notify();
-                            },
-                        )),
+                            })),
                     ),
             )
             .child(self.field(t.device))
@@ -1875,7 +1869,7 @@ impl Workspace {
                     .flex()
                     .gap(px(6.))
                     .child(
-                        self.segment("device-auto", t.device_auto, device == DeviceChoice::Auto)
+                        self.segment(t.device_auto, device == DeviceChoice::Auto)
                             .id("device-auto")
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -1884,22 +1878,16 @@ impl Workspace {
                             })),
                     )
                     .child(
-                        self.segment(
-                            "device-nvidia",
-                            t.device_nvidia,
-                            device == DeviceChoice::Nvidia,
-                        )
-                        .id("device-nvidia")
-                        .cursor_pointer()
-                        .on_click(cx.listener(
-                            |this, _: &ClickEvent, _, cx| {
+                        self.segment(t.device_nvidia, device == DeviceChoice::Nvidia)
+                            .id("device-nvidia")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.set_device(DeviceChoice::Nvidia);
                                 cx.notify();
-                            },
-                        )),
+                            })),
                     )
                     .child(
-                        self.segment("device-cpu", t.device_cpu, device == DeviceChoice::Cpu)
+                        self.segment(t.device_cpu, device == DeviceChoice::Cpu)
                             .id("device-cpu")
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -2070,6 +2058,9 @@ impl Workspace {
                 t.plugin_manifest_error,
                 i18n::manifest_error_text(self.locale, error)
             )),
+            Some(Notice::FileTooLarge(path)) => {
+                Some(format!("{} {}", t.file_too_large, path.to_string_lossy()))
+            }
             None => None,
         };
         let left = failure

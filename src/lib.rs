@@ -3,6 +3,7 @@
 
 pub mod app;
 pub mod compat;
+mod fsutil;
 pub mod inference;
 pub mod pipeline;
 pub mod ui;

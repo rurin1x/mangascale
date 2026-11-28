@@ -53,12 +53,15 @@ pub fn save_to(path: &Path, settings: &Settings) -> Result<(), String> {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
     let text = serde_json::to_string_pretty(settings).map_err(|error| error.to_string())?;
-    let temp = path.with_extension("json.tmp");
-    std::fs::write(&temp, text).map_err(|error| error.to_string())?;
-    if path.exists() {
-        std::fs::remove_file(path).map_err(|error| error.to_string())?;
-    }
-    std::fs::rename(&temp, path).map_err(|error| error.to_string())
+    let temp = crate::fsutil::temp_path(path);
+    std::fs::write(&temp, text).map_err(|error| {
+        let _ = std::fs::remove_file(&temp);
+        error.to_string()
+    })?;
+    crate::fsutil::replace_file(&temp, path).map_err(|error| {
+        let _ = std::fs::remove_file(&temp);
+        error.to_string()
+    })
 }
 
 #[cfg(test)]
@@ -76,6 +79,28 @@ mod tests {
         };
         save_to(&path, &settings).unwrap();
         assert_eq!(load_from(&path).unwrap(), settings);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn saving_twice_keeps_the_new_settings() {
+        let dir = std::env::temp_dir().join(format!("mangascale-overwrite-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        save_to(
+            &path,
+            &Settings {
+                language: LanguageChoice::English,
+                device: DeviceChoice::Cpu,
+            },
+        )
+        .unwrap();
+        let latest = Settings {
+            language: LanguageChoice::Russian,
+            device: DeviceChoice::Nvidia,
+        };
+        save_to(&path, &latest).unwrap();
+        assert_eq!(load_from(&path).unwrap(), latest);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

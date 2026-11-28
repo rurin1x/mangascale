@@ -8,7 +8,7 @@
 pub mod tiling;
 
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Mutex, OnceLock};
 
 use image::RgbImage;
 use ort::environment::Environment;
@@ -17,11 +17,10 @@ use ort::session::builder::GraphOptimizationLevel;
 use ort::value::Tensor;
 use serde::{Deserialize, Serialize};
 
-use crate::pipeline::{Progress, ProgressFn, RunError, TILE_OVERLAP, Tiler, UpscaleBackend};
+use crate::pipeline::{
+    MAX_IMAGE_PIXELS, Progress, ProgressFn, RunError, TILE_OVERLAP, Tiler, UpscaleBackend,
+};
 use tiling::{Axis, TileBlender, split_into_segments};
-
-/// Fail before allocating an unreasonably large float canvas.
-pub const MAX_OUTPUT_PIXELS: u64 = 40_000_000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -30,24 +29,6 @@ pub enum DeviceChoice {
     Auto,
     Nvidia,
     Cpu,
-}
-
-impl DeviceChoice {
-    pub fn id(self) -> &'static str {
-        match self {
-            DeviceChoice::Auto => "auto",
-            DeviceChoice::Nvidia => "nvidia",
-            DeviceChoice::Cpu => "cpu",
-        }
-    }
-
-    pub fn from_id(id: &str) -> Self {
-        match id {
-            "nvidia" => DeviceChoice::Nvidia,
-            "cpu" => DeviceChoice::Cpu,
-            _ => DeviceChoice::Auto,
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -77,20 +58,8 @@ pub struct RuntimeInfo {
     cuda_dll_error: Option<String>,
 }
 
-static RUNTIME: LazyLock<Result<RuntimeInfo, RuntimeError>> = LazyLock::new(|| {
-    let dir = runtime_dir();
-    let dll = resolve_dll_chain(&dir)?;
-    let cuda_dll_error = add_runtime_dll_directories(&dir);
-    let builder = ort::init_from(&dll).map_err(|error| RuntimeError::Load(error.to_string()))?;
-    let environment = builder
-        .build()
-        .map_err(|error| RuntimeError::Load(error.to_string()))?;
-    Ok(RuntimeInfo {
-        environment,
-        dll,
-        cuda_dll_error,
-    })
-});
+static RUNTIME: OnceLock<RuntimeInfo> = OnceLock::new();
+static RUNTIME_INIT: Mutex<()> = Mutex::new(());
 
 pub fn runtime_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("MANGASCALE_RUNTIME_DIR") {
@@ -105,7 +74,30 @@ pub fn runtime_dir() -> PathBuf {
 }
 
 fn runtime() -> Result<&'static RuntimeInfo, RuntimeError> {
-    RUNTIME.as_ref().map_err(Clone::clone)
+    if let Some(info) = RUNTIME.get() {
+        return Ok(info);
+    }
+    // A failed lookup is not cached: installing `runtime/` after a first
+    // failure should fix the next run without restarting the application.
+    let _guard = RUNTIME_INIT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(info) = RUNTIME.get() {
+        return Ok(info);
+    }
+    let dir = runtime_dir();
+    let dll = resolve_dll_chain(&dir)?;
+    let cuda_dll_error = add_runtime_dll_directories(&dir);
+    let builder = ort::init_from(&dll).map_err(|error| RuntimeError::Load(error.to_string()))?;
+    let environment = builder
+        .build()
+        .map_err(|error| RuntimeError::Load(error.to_string()))?;
+    let info = RuntimeInfo {
+        environment,
+        dll,
+        cuda_dll_error,
+    };
+    Ok(RUNTIME.get_or_init(|| info))
 }
 
 /// Prefer the portable layout (`runtime/cuda`, `runtime/cudnn`), then flat
@@ -225,7 +217,6 @@ pub struct ModelInfo {
     pub name: String,
     pub scale: u32,
     pub channels: u32,
-    pub license: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -328,7 +319,7 @@ impl Upscaler {
         path: &Path,
         device: ActiveDevice,
     ) -> Result<Self, OpenError> {
-        let (name, scale, license, channels) = {
+        let (name, scale, channels) = {
             let metadata = session
                 .metadata()
                 .map_err(|error| OpenError::Metadata(error.to_string()))?;
@@ -345,7 +336,6 @@ impl Upscaler {
                 .and_then(|value| value.parse::<u32>().ok())
                 .filter(|scale| (1..=8).contains(scale))
                 .unwrap_or(4);
-            let license = metadata.custom("license");
             let input_channels = match session.inputs().first() {
                 Some(outlet) => match outlet.dtype() {
                     ort::value::ValueType::Tensor { shape, .. } => shape
@@ -362,7 +352,7 @@ impl Upscaler {
                 .and_then(|value| value.parse::<u32>().ok())
                 .or(input_channels)
                 .unwrap_or(3);
-            (name, scale, license, channels)
+            (name, scale, channels)
         };
         if channels != 3 {
             return Err(OpenError::UnsupportedChannels(channels));
@@ -373,7 +363,6 @@ impl Upscaler {
                 name,
                 scale,
                 channels,
-                license,
             },
             device,
         })
@@ -423,6 +412,18 @@ impl Upscaler {
         if out_shape.len() != 4 {
             return Err(RunError::Backend {
                 detail: format!("model returned a tensor of rank {}", out_shape.len()),
+            });
+        }
+        if out_shape[0] != 1 || out_shape[1] != 3 {
+            return Err(RunError::Backend {
+                detail: format!(
+                    "model returned shape [{}], expected [1, 3, h, w]",
+                    out_shape
+                        .iter()
+                        .map(|value| value.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
             });
         }
         let expected = (height * scale, width * scale);
@@ -484,7 +485,7 @@ impl UpscaleBackend for Upscaler {
         let scale = self.info.scale;
         let (width, height) = input.dimensions();
         let output_pixels = (width as u64 * scale as u64) * (height as u64 * scale as u64);
-        if output_pixels > MAX_OUTPUT_PIXELS {
+        if output_pixels > MAX_IMAGE_PIXELS {
             return Err(RunError::OutputTooLarge {
                 width: width * scale,
                 height: height * scale,
@@ -570,13 +571,6 @@ impl UpscaleBackend for Upscaler {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn device_choice_round_trips() {
-        for choice in [DeviceChoice::Auto, DeviceChoice::Nvidia, DeviceChoice::Cpu] {
-            assert_eq!(DeviceChoice::from_id(choice.id()), choice);
-        }
-    }
 
     #[test]
     fn scan_models_filters_by_extension() {

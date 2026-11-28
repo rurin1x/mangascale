@@ -30,22 +30,51 @@ pub struct ImageError {
 }
 
 pub fn decode_image(path: &Path) -> Result<RgbImage, ImageError> {
-    let reader = image::ImageReader::open(path).map_err(|error| ImageError {
+    let error = |detail: String| ImageError {
         path: path.to_path_buf(),
-        detail: error.to_string(),
-    })?;
-    let image = reader
-        .with_guessed_format()
-        .map_err(|error| ImageError {
-            path: path.to_path_buf(),
-            detail: error.to_string(),
-        })?
-        .decode()
-        .map_err(|error| ImageError {
-            path: path.to_path_buf(),
-            detail: error.to_string(),
-        })?;
+        detail,
+    };
+    let dimensions = image::ImageReader::open(path)
+        .map_err(|error| error.to_string())
+        .and_then(|reader| {
+            reader
+                .with_guessed_format()
+                .map_err(|error| error.to_string())
+        })
+        .and_then(|reader| reader.into_dimensions().map_err(|error| error.to_string()))
+        .map_err(error)?;
+    check_dimensions(path, dimensions.0, dimensions.1)?;
+    let image = image::ImageReader::open(path)
+        .map_err(|error| error.to_string())
+        .and_then(|reader| {
+            reader
+                .with_guessed_format()
+                .map_err(|error| error.to_string())
+        })
+        .and_then(|reader| reader.decode().map_err(|error| error.to_string()))
+        .map_err(error)?;
     Ok(image.to_rgb8())
+}
+
+fn check_dimensions(path: &Path, width: u32, height: u32) -> Result<(), ImageError> {
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels > pipeline::MAX_IMAGE_PIXELS {
+        return Err(ImageError {
+            path: path.to_path_buf(),
+            detail: format!(
+                "image is {width}x{height} ({} MP); the limit is {} MP",
+                pixels / 1_000_000,
+                pipeline::MAX_IMAGE_PIXELS / 1_000_000
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Display copy of a decoded image; built on the decode thread so the window
+/// never resamples a multi-megapixel page itself.
+pub fn preview(image: &RgbImage) -> RgbImage {
+    downscale(image, PREVIEW_SIDE)
 }
 
 /// Downscale for display only; the full-resolution image stays for saving.
@@ -211,7 +240,6 @@ impl Running {
 pub enum Failure {
     Open(OpenError),
     Run(RunError),
-    Save(String),
 }
 
 pub struct AppState {
@@ -420,6 +448,20 @@ impl AppState {
     }
 
     pub fn add_node(&mut self, kind: NodeKind) {
+        // One writer is the run's contract; select the existing one instead of
+        // silently adding a destination the pipeline would never execute.
+        if kind == NodeKind::Output
+            && let Some(index) = self
+                .nodes
+                .iter()
+                .position(|node| node.kind() == NodeKind::Output)
+        {
+            let node = &mut self.nodes[index];
+            node.enabled = true;
+            self.selected = Some(node.id);
+            self.refresh_issues();
+            return;
+        }
         let options = match kind {
             NodeKind::Source => NodeOptions::Source { path: None },
             NodeKind::Resize => NodeOptions::Resize { percent: 100 },
@@ -590,6 +632,17 @@ impl AppState {
         self.refresh_issues();
     }
 
+    /// The worker vanished without a terminal event (a panic, for example):
+    /// leave the editor usable and say what happened instead of staying busy.
+    pub fn fail_run_thread(&mut self) {
+        if self.running.is_some() {
+            self.running = None;
+            self.failure = Some(Failure::Run(RunError::Backend {
+                detail: "the run thread stopped without a result".to_string(),
+            }));
+        }
+    }
+
     pub fn clear_result(&mut self) {
         self.result = None;
         self.failure = None;
@@ -742,6 +795,34 @@ mod tests {
         assert_eq!(state.running.as_ref().unwrap().tiles_done, 1);
         assert!(state.apply_event(JobEvent::Cancelled));
         assert!(state.running.is_none());
+    }
+
+    #[test]
+    fn oversized_sources_are_refused_before_decoding() {
+        let path = Path::new("page.png");
+        assert!(check_dimensions(path, 4000, 4000).is_ok());
+        let error = check_dimensions(path, 20_000, 20_000).unwrap_err();
+        assert!(error.detail.contains("400 MP"));
+    }
+
+    #[test]
+    fn a_dead_worker_clears_the_busy_state() {
+        let mut state = state();
+        state.running = Some(Running {
+            stage: Stage::Upscale,
+            model_loading: false,
+            device: None,
+            tiles_done: 1,
+            tiles_total: 2,
+            started: Instant::now(),
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        state.fail_run_thread();
+        assert!(state.running.is_none());
+        assert!(matches!(
+            state.failure,
+            Some(Failure::Run(RunError::Backend { .. }))
+        ));
     }
 
     #[test]

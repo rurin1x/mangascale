@@ -41,8 +41,8 @@ optional `requires`, and the `page`/`worker` sandbox. The rules mirror
 `src/lib/plugins/manifest.ts`, including "a worker plugin may only ask for
 `pipeline`".
 
-The Settings pane's "Check plugin…" button reads a manifest and shows the
-verdict and the required host, without running the code. Both unmodified
+The Settings pane's "Check plugin…" button reads a manifest (up to 64 KiB) and
+shows the verdict and the required host, without running the code. Both unmodified
 example manifests in `tests/fixtures/plugins/` pass the reader:
 
 | Example                   | Sandbox | Capabilities                     | Execution requirement |
@@ -100,7 +100,12 @@ protocol today.
 
 - One image at a time; PNG and JPEG only.
 - Three-channel models only; FP32 only; the model defines the scale.
-- Exact and whole-image tiling; fixed 32 px overlap; results larger than 40 MP
-  are refused before allocation.
+- Exact and whole-image tiling; fixed 32 px overlap. Source images are checked
+  from their header and both sources and results larger than 40 MP are refused
+  before an image buffer is allocated.
+- Manifest files are read up to 64 KiB and presets up to 4 MiB; larger files are
+  refused instead of parsed.
+- The runtime folder is looked up again on each run start, so a runtime installed
+  after launch is used without restarting the application.
 - Windows is the only measured platform. The runtime folder is portable in
   layout, but macOS/Linux builds have no file dialogs and are untested.

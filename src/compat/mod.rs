@@ -160,7 +160,7 @@ fn valid_integrity(integrity: &str) -> bool {
     digest.len() == 64
         && digest
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/' || c == '=')
+            .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/')
 }
 
 pub fn parse_manifest(text: &str) -> Result<PluginManifest, ManifestError> {
@@ -182,7 +182,7 @@ pub fn parse_manifest(text: &str) -> Result<PluginManifest, ManifestError> {
         });
     }
     let name = required_string(&value, "name")?.to_string();
-    if name.len() > 80 {
+    if name.encode_utf16().count() > 80 {
         return Err(ManifestError::Invalid {
             field: "name",
             detail: "longer than 80 characters".to_string(),
@@ -195,12 +195,14 @@ pub fn parse_manifest(text: &str) -> Result<PluginManifest, ManifestError> {
             detail: "use semantic versioning like 1.2.0".to_string(),
         });
     }
-    let api = match object.get("api") {
-        Some(Value::Number(number)) => number.as_u64().unwrap_or(0) as u32,
+    let api = match object.get("api").and_then(Value::as_f64) {
+        Some(number) if number.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(&number) => {
+            number as u32
+        }
         Some(_) => {
             return Err(ManifestError::Invalid {
                 field: "api",
-                detail: "expected a number".to_string(),
+                detail: "expected a whole number generation".to_string(),
             });
         }
         None => return Err(ManifestError::Missing("api")),
@@ -232,7 +234,7 @@ pub fn parse_manifest(text: &str) -> Result<PluginManifest, ManifestError> {
             }
             Some(integrity.clone())
         }
-        Some(Value::Null) | None => None,
+        None => None,
         Some(_) => {
             return Err(ManifestError::Invalid {
                 field: "integrity",
@@ -269,7 +271,7 @@ pub fn parse_manifest(text: &str) -> Result<PluginManifest, ManifestError> {
         Some(Value::String(sandbox)) => {
             return Err(ManifestError::UnsupportedSandbox(sandbox.clone()));
         }
-        Some(Value::Null) | None => Sandbox::Page,
+        None => Sandbox::Page,
         Some(_) => {
             return Err(ManifestError::Invalid {
                 field: "sandbox",
@@ -286,34 +288,73 @@ pub fn parse_manifest(text: &str) -> Result<PluginManifest, ManifestError> {
         });
     }
 
-    let description = object
-        .get("description")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let descriptions = object
-        .get("descriptions")
-        .and_then(Value::as_object)
-        .map(|map| {
-            map.iter()
-                .filter_map(|(locale, text)| {
-                    text.as_str().map(|text| (locale.clone(), text.to_string()))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let requires = object
-        .get("requires")
-        .and_then(Value::as_object)
-        .map(|map| {
-            map.iter()
-                .filter_map(|(id, version)| {
-                    version
-                        .as_str()
-                        .map(|version| (id.clone(), version.to_string()))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let description = match object.get("description") {
+        None => None,
+        Some(Value::String(text)) if text.encode_utf16().count() <= 400 => Some(text.clone()),
+        Some(Value::String(_)) => {
+            return Err(ManifestError::Invalid {
+                field: "description",
+                detail: "longer than 400 characters".to_string(),
+            });
+        }
+        Some(_) => {
+            return Err(ManifestError::Invalid {
+                field: "description",
+                detail: "expected a string".to_string(),
+            });
+        }
+    };
+    let mut descriptions = BTreeMap::new();
+    if let Some(value) = object.get("descriptions") {
+        let map = value.as_object().ok_or(ManifestError::Invalid {
+            field: "descriptions",
+            detail: "expected an object".to_string(),
+        })?;
+        for (locale, text) in map {
+            let text = match text {
+                Value::String(text) if text.encode_utf16().count() <= 400 => text.clone(),
+                Value::String(_) => {
+                    return Err(ManifestError::Invalid {
+                        field: "descriptions",
+                        detail: format!("“{locale}” is longer than 400 characters"),
+                    });
+                }
+                _ => {
+                    return Err(ManifestError::Invalid {
+                        field: "descriptions",
+                        detail: format!("“{locale}” is not a string"),
+                    });
+                }
+            };
+            descriptions.insert(locale.clone(), text);
+        }
+    }
+    let mut requires = BTreeMap::new();
+    if let Some(value) = object.get("requires") {
+        let map = value.as_object().ok_or(ManifestError::Invalid {
+            field: "requires",
+            detail: "expected an object".to_string(),
+        })?;
+        for (id, version) in map {
+            if !valid_id(id) {
+                return Err(ManifestError::Invalid {
+                    field: "requires",
+                    detail: format!("“{id}” is not a plugin id"),
+                });
+            }
+            let version = version.as_str().ok_or(ManifestError::Invalid {
+                field: "requires",
+                detail: format!("“{id}” has a non-string version"),
+            })?;
+            if !valid_version(version) {
+                return Err(ManifestError::Invalid {
+                    field: "requires",
+                    detail: format!("“{id}” has an invalid version"),
+                });
+            }
+            requires.insert(id.clone(), version.to_string());
+        }
+    }
 
     Ok(PluginManifest {
         id,
@@ -407,6 +448,43 @@ mod tests {
     }
 
     #[test]
+    fn accepts_an_integral_float_api_and_refuses_an_out_of_range_one() {
+        let text = include_str!("../../tests/fixtures/plugins/writer-suffix.json")
+            .replace("\"api\": 2", "\"api\": 2.0");
+        assert_eq!(parse_manifest(&text).unwrap().api, PLUGIN_API);
+        let text = include_str!("../../tests/fixtures/plugins/writer-suffix.json")
+            .replace("\"api\": 2", "\"api\": 4294967298");
+        assert!(matches!(
+            parse_manifest(&text).unwrap_err(),
+            ManifestError::Invalid { field: "api", .. }
+        ));
+    }
+
+    #[test]
+    fn rejects_null_integrity_and_sandbox() {
+        let text = include_str!("../../tests/fixtures/plugins/writer-suffix.json").replace(
+            "\"integrity\": \"sha384-KUpShL2J/Vx5S3amhgfQLnZ83urkJwoSFHUVSbwMwUWMnhGcl+PDBZQtNLGpiwKH\"",
+            "\"integrity\": null",
+        );
+        assert!(matches!(
+            parse_manifest(&text).unwrap_err(),
+            ManifestError::Invalid {
+                field: "integrity",
+                ..
+            }
+        ));
+        let text = include_str!("../../tests/fixtures/plugins/writer-suffix.json")
+            .replace("\"sandbox\": \"worker\"", "\"sandbox\": null");
+        assert!(matches!(
+            parse_manifest(&text).unwrap_err(),
+            ManifestError::Invalid {
+                field: "sandbox",
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn rejects_a_worker_that_asks_for_page_capabilities() {
         let text = include_str!("../../tests/fixtures/plugins/writer-suffix.json")
             .replace("\"pipeline\"", "\"ui\"");
@@ -432,6 +510,21 @@ mod tests {
         assert!(matches!(
             parse_manifest(&bad_id).unwrap_err(),
             ManifestError::Invalid { field: "id", .. }
+        ));
+    }
+
+    #[test]
+    fn rejects_an_invalid_requires_entry() {
+        let text = include_str!("../../tests/fixtures/plugins/sequence.json").replace(
+            "\"api\": 2",
+            "\"api\": 2,\n  \"requires\": { \"Bad Id\": \"1.0.0\" }",
+        );
+        assert!(matches!(
+            parse_manifest(&text).unwrap_err(),
+            ManifestError::Invalid {
+                field: "requires",
+                ..
+            }
         ));
     }
 

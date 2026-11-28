@@ -5,6 +5,7 @@
 
 pub mod preset;
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -12,6 +13,8 @@ use std::time::{Duration, Instant};
 use image::imageops::FilterType;
 use image::{ImageEncoder, RgbImage};
 
+/// Largest result this build allocates, checked before a resize or upscale.
+pub const MAX_IMAGE_PIXELS: u64 = 40_000_000;
 /// Fixed overlap used by the reference tiler between neighbouring tiles.
 pub const TILE_OVERLAP: u32 = 32;
 /// Tile size the editor starts with, matching the reference default.
@@ -222,7 +225,8 @@ pub fn validate(nodes: &[Node]) -> Vec<Issue> {
             NodeOptions::Upscale { model, .. } => match model {
                 None => issues.push(Issue::MissingModel),
                 Some(path) => {
-                    if path.extension().and_then(|value| value.to_str()) != Some("onnx") {
+                    let extension = path.extension().and_then(|value| value.to_str());
+                    if !extension.is_some_and(|value| value.eq_ignore_ascii_case("onnx")) {
                         issues.push(Issue::ModelNotOnnx(path.clone()));
                     } else if !path.is_file() {
                         issues.push(Issue::ModelNotFound(path.clone()));
@@ -246,7 +250,7 @@ pub fn validate(nodes: &[Node]) -> Vec<Issue> {
         .collect();
     if outputs.is_empty() {
         issues.push(Issue::NoOutputNode);
-    } else if outputs.iter().all(|path| path.is_none()) {
+    } else if outputs.iter().any(|path| path.is_none()) {
         issues.push(Issue::NoOutputPath);
     }
 
@@ -282,6 +286,9 @@ pub fn run(
                 let scale = *percent as f32 / 100.0;
                 let width = ((image.width() as f32 * scale).round() as u32).max(1);
                 let height = ((image.height() as f32 * scale).round() as u32).max(1);
+                if (width as u64) * (height as u64) > MAX_IMAGE_PIXELS {
+                    return Err(RunError::OutputTooLarge { width, height });
+                }
                 image = image::imageops::resize(&image, width, height, FilterType::Lanczos3);
             }
             NodeOptions::Upscale { tiler, tile, .. } => {
@@ -329,33 +336,30 @@ pub fn save_image(image: &RgbImage, path: &Path, format: OutputFormat) -> Result
         })?;
     }
 
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("output");
-    let temp = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
+    let temp = crate::fsutil::temp_path(path);
 
-    let write = || -> Result<(), RunError> {
+    let encode = || -> Result<(), RunError> {
         let file = std::fs::File::create(&temp).map_err(|error| RunError::Io {
             path: temp.clone(),
             detail: error.to_string(),
         })?;
-        let writer = std::io::BufWriter::new(file);
+        let mut writer = std::io::BufWriter::new(file);
         let encode_error = |error: image::ImageError| RunError::Encode {
             path: path.to_path_buf(),
             detail: error.to_string(),
         };
         match format {
-            OutputFormat::Png => image::codecs::png::PngEncoder::new(writer)
+            OutputFormat::Png => image::codecs::png::PngEncoder::new(&mut writer)
                 .write_image(
                     image.as_raw(),
                     image.width(),
                     image.height(),
                     image::ExtendedColorType::Rgb8,
                 )
-                .map_err(encode_error),
+                .map_err(encode_error)?,
             OutputFormat::Jpeg => {
-                let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(writer, 92);
+                let mut encoder =
+                    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, 92);
                 encoder
                     .encode(
                         image.as_raw(),
@@ -363,21 +367,25 @@ pub fn save_image(image: &RgbImage, path: &Path, format: OutputFormat) -> Result
                         image.height(),
                         image::ExtendedColorType::Rgb8,
                     )
-                    .map_err(encode_error)
+                    .map_err(encode_error)?
             }
         }
-    };
-
-    write()?;
-    // Windows refuses to rename over an existing file; drop the old result
-    // only after the new one is complete.
-    if path.exists() {
-        std::fs::remove_file(path).map_err(|error| RunError::Io {
+        // The encoders may leave their last bytes in the buffer; a failed
+        // flush must not be hidden by a successful move.
+        let io_error = |error: std::io::Error| RunError::Io {
             path: path.to_path_buf(),
             detail: error.to_string(),
-        })?;
+        };
+        writer.flush().map_err(io_error)?;
+        writer.get_ref().sync_all().map_err(io_error)?;
+        Ok(())
+    };
+
+    if let Err(error) = encode() {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error);
     }
-    std::fs::rename(&temp, path).map_err(|error| {
+    crate::fsutil::replace_file(&temp, path).map_err(|error| {
         let _ = std::fs::remove_file(&temp);
         RunError::Io {
             path: path.to_path_buf(),
@@ -518,6 +526,49 @@ mod tests {
         let error = run(&nodes, &image, &mut backend, &mut |_| {}, &cancel).unwrap_err();
         assert_eq!(error, RunError::Cancelled);
         assert!(!output.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn uppercase_model_extensions_validate() {
+        let dir = temp_dir();
+        let model = dir.join("MODEL.ONNX");
+        std::fs::write(&model, b"").unwrap();
+        let source = dir.join("in.png");
+        RgbImage::new(1, 1).save(&source).unwrap();
+        let nodes = vec![
+            Node::new(1, NodeOptions::Source { path: Some(source) }),
+            Node::new(
+                2,
+                NodeOptions::Upscale {
+                    model: Some(model),
+                    tiler: Tiler::Exact,
+                    tile: DEFAULT_TILE_SIZE,
+                },
+            ),
+            Node::new(
+                3,
+                NodeOptions::Output {
+                    path: Some(dir.join("out.png")),
+                    format: OutputFormat::Png,
+                },
+            ),
+        ];
+        assert_eq!(validate(&nodes), Vec::new());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn saving_over_an_existing_file_keeps_the_new_result() {
+        let dir = temp_dir();
+        let path = dir.join("overwrite.png");
+        let first = RgbImage::from_pixel(2, 2, image::Rgb([1, 2, 3]));
+        let second = RgbImage::from_pixel(3, 1, image::Rgb([9, 8, 7]));
+        save_image(&first, &path, OutputFormat::Png).unwrap();
+        save_image(&second, &path, OutputFormat::Png).unwrap();
+        let saved = image::open(&path).unwrap().to_rgb8();
+        assert_eq!(saved.dimensions(), (3, 1));
+        assert_eq!(saved.get_pixel(0, 0), &image::Rgb([9, 8, 7]));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
