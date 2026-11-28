@@ -173,6 +173,8 @@ today.
 - Windows is the only measured platform. The runtime folder is portable in
   layout. A Linux build in WSL failed in the upstream GPUI dependency chain:
   `xattr 0.2.3` does not compile with the locked `libc` because `ENOATTR` is
-  absent; macOS was not attempted. UI file dialogs are Windows-only.
+  absent. macOS was attempted as a cross-target check only; it fails in
+  `ring 0.17.14`'s build script because this host has no C compiler or Apple
+  SDK, so no macOS binary exists. UI file dialogs are Windows-only.
 - The optional Node host is not bundled in the application archive. Node 22.17
   was used for the live plugin check; other Node versions were not measured.
