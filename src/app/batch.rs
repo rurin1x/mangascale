@@ -234,7 +234,7 @@ pub fn start_batch(request: BatchRequest) -> BatchJob {
                         failed += 1;
                         let _ = sender.send(BatchEvent::FileFailed {
                             index,
-                            detail: format!("{} — {}", error.path.display(), error.detail),
+                            detail: error.detail,
                         });
                         continue;
                     }

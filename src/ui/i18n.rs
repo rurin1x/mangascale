@@ -167,8 +167,8 @@ pub struct Strings {
     pub writing: &'static str,
     pub tiles: &'static str,
     pub done: &'static str,
-    pub failed: &'static str,
-    pub files: &'static str,
+    pub error_forms: [&'static str; 3],
+    pub file_forms: [&'static str; 3],
     pub pending: &'static str,
     pub running: &'static str,
     pub cancelled: &'static str,
@@ -333,8 +333,8 @@ pub const EN: Strings = Strings {
     writing: "Saving…",
     tiles: "Tiles",
     done: "Done",
-    failed: "failed",
-    files: "files",
+    error_forms: ["error", "errors", "errors"],
+    file_forms: ["file", "files", "files"],
     pending: "Pending",
     running: "Running",
     cancelled: "Cancelled",
@@ -499,8 +499,8 @@ pub const RU: Strings = Strings {
     writing: "Сохранение…",
     tiles: "Плитки",
     done: "Готово",
-    failed: "ошибок",
-    files: "файлов",
+    error_forms: ["ошибка", "ошибки", "ошибок"],
+    file_forms: ["файл", "файла", "файлов"],
     pending: "В очереди",
     running: "В работе",
     cancelled: "Отменено",
@@ -602,6 +602,42 @@ pub const RU: Strings = Strings {
     error_session_cpu: "Сессия на CPU не запустилась.",
     error_metadata: "Не удалось прочитать метаданные модели.",
 };
+
+fn plural_index(locale: Locale, count: usize) -> usize {
+    if locale == Locale::Ru {
+        let last_two = count % 100;
+        let last = count % 10;
+        if (11..=14).contains(&last_two) {
+            2
+        } else if last == 1 {
+            0
+        } else if (2..=4).contains(&last) {
+            1
+        } else {
+            2
+        }
+    } else if count == 1 {
+        0
+    } else {
+        1
+    }
+}
+
+fn count_text(locale: Locale, count: usize, forms: [&'static str; 3]) -> String {
+    format!("{count} {}", forms[plural_index(locale, count)])
+}
+
+pub fn count_files(locale: Locale, count: usize) -> String {
+    count_text(locale, count, strings(locale).file_forms)
+}
+
+pub fn count_errors(locale: Locale, count: usize) -> String {
+    count_text(locale, count, strings(locale).error_forms)
+}
+
+pub fn error_label(locale: Locale) -> &'static str {
+    strings(locale).error_forms[0]
+}
 
 pub fn strings(locale: Locale) -> &'static Strings {
     match locale {
@@ -783,6 +819,20 @@ mod tests {
             resolve(LanguageChoice::Russian, &["en-US".to_string()]),
             Locale::Ru
         );
+    }
+
+    #[test]
+    fn russian_counts_use_the_right_plural_form() {
+        assert_eq!(count_files(Locale::Ru, 1), "1 файл");
+        assert_eq!(count_files(Locale::Ru, 2), "2 файла");
+        assert_eq!(count_files(Locale::Ru, 4), "4 файла");
+        assert_eq!(count_files(Locale::Ru, 5), "5 файлов");
+        assert_eq!(count_files(Locale::Ru, 11), "11 файлов");
+        assert_eq!(count_files(Locale::Ru, 21), "21 файл");
+        assert_eq!(count_errors(Locale::Ru, 1), "1 ошибка");
+        assert_eq!(count_errors(Locale::Ru, 3), "3 ошибки");
+        assert_eq!(count_files(Locale::En, 1), "1 file");
+        assert_eq!(count_files(Locale::En, 2), "2 files");
     }
 
     #[test]

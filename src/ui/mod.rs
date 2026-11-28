@@ -2265,7 +2265,11 @@ impl Workspace {
                 .child(if self.state.queue.is_empty() {
                     t.queue_empty.to_string()
                 } else {
-                    format!("{} {} · {}", self.state.queue.len(), t.files, t.ready)
+                    format!(
+                        "{} · {}",
+                        i18n::count_files(self.locale, self.state.queue.len()),
+                        t.ready
+                    )
                 })
                 .into_any_element()
         } else {
@@ -2280,13 +2284,17 @@ impl Workspace {
                         .font_weight(FontWeight::MEDIUM)
                         .child(t.done),
                 )
-                .child(format!("{}/{} · {} {}", done, total, failed, t.failed))
+                .child(format!(
+                    "{done}/{total} · {}",
+                    i18n::count_errors(self.locale, failed)
+                ))
                 .child(div().flex_1())
-                .child(div().text_xs().text_color(rgb(theme::MUTED)).child(format!(
-                    "{} {}",
-                    self.state.queue.len(),
-                    t.files
-                )))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(theme::MUTED))
+                        .child(i18n::count_files(self.locale, self.state.queue.len())),
+                )
                 .into_any_element()
         };
 
@@ -2695,11 +2703,12 @@ impl Workspace {
                                         .child(t.include_subfolders),
                                 ),
                         )
-                        .child(div().text_xs().text_color(rgb(theme::MUTED)).child(format!(
-                            "{} {}",
-                            self.state.queue.len(),
-                            t.files
-                        )));
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme::MUTED))
+                                .child(i18n::count_files(self.locale, self.state.queue.len())),
+                        );
                 } else {
                     let size = self.state.source.as_ref().map(|image| {
                         format!("{}: {}×{}", t.image_size, image.width(), image.height())
@@ -3248,7 +3257,9 @@ impl Workspace {
                         format!("{width}×{height} · {elapsed_ms} ms"),
                         theme::SUCCESS,
                     ),
-                    app::batch::QueueStatus::Failed(_) => (t.failed.to_string(), theme::DANGER),
+                    app::batch::QueueStatus::Failed(_) => {
+                        (i18n::error_label(self.locale).to_string(), theme::DANGER)
+                    }
                     app::batch::QueueStatus::Cancelled => (t.cancelled.to_string(), theme::WARNING),
                 };
                 let detail = match &item.status {
@@ -3256,11 +3267,11 @@ impl Workspace {
                     _ => None,
                 };
                 let input = item.input.clone();
-                let name = item
-                    .relative
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| item.input.to_string_lossy().into_owned());
+                let name = if item.relative.as_os_str().is_empty() {
+                    item.input.to_string_lossy().into_owned()
+                } else {
+                    item.relative.to_string_lossy().into_owned()
+                };
                 div()
                     .flex()
                     .flex_col()
@@ -3362,9 +3373,8 @@ impl Workspace {
                     .text_xs()
                     .text_color(rgb(theme::MUTED))
                     .child(format!(
-                        "{} {} · {} {}",
-                        self.state.queue.len(),
-                        t.files,
+                        "{} · {} {}",
+                        i18n::count_files(self.locale, self.state.queue.len()),
                         done,
                         t.done
                     )),
