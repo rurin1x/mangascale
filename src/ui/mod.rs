@@ -3348,7 +3348,7 @@ impl Workspace {
                                 .min_w(px(0.))
                                 .text_xs()
                                 .text_color(rgb(theme::MUTED))
-                                .truncate()
+                                .whitespace_normal()
                                 .child(detail),
                         )
                     })
