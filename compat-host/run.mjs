@@ -4,7 +4,7 @@
 // available. The plugin runs in a resource-limited worker and sees only the
 // config it is handed, matching the reference worker tier.
 import { createHash } from "node:crypto";
-import { readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
+import { readFile, realpath, rename, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
@@ -95,6 +95,7 @@ async function main() {
     resourceLimits: { maxOldGenerationSizeMb: 64, stackSizeMb: 4 },
   });
   const logs = [];
+  let logBytes = 0;
   let settled = false;
   const stop = (error) => {
     if (settled) return;
@@ -107,8 +108,12 @@ async function main() {
   worker.on("error", (error) => stop(error.message));
   worker.on("message", async (msg) => {
     if (msg.type === "log") {
-      logs.push(String(msg.text));
-      process.stderr.write(`plugin ${manifest.id}: ${msg.text}\n`);
+      const text = String(msg.text);
+      if (logBytes + text.length <= 32 * 1024 && logs.length < 256) {
+        logs.push(text);
+        process.stderr.write(`plugin ${manifest.id}: ${text}\n`);
+      }
+      logBytes += text.length;
     } else if (msg.type === "ready" && !settled) {
       clearTimeout(timer);
       const callTimer = setTimeout(
@@ -123,6 +128,9 @@ async function main() {
       clearTimeout(hookTimer.get("current"));
       await worker.terminate();
       const text = JSON.stringify(msg.config, null, 2);
+      if (Buffer.byteLength(text) > CONFIG_LIMIT) {
+        fail("plugin config exceeds 4 MiB");
+      }
       const temp = `${outputPath}.${process.pid}.tmp`;
       await writeFile(temp, text, "utf8");
       await rename(temp, outputPath);

@@ -38,9 +38,14 @@ pub struct FolderScan {
 /// a corrupt image still enters the queue so the batch reports it per file.
 pub fn scan_folder(dir: &Path, recursive: bool) -> Result<FolderScan, String> {
     let mut stack = vec![dir.to_path_buf()];
+    let mut visited = HashSet::new();
     let mut files = Vec::new();
     let mut truncated = false;
     while let Some(current) = stack.pop() {
+        let key = current.canonicalize().unwrap_or_else(|_| current.clone());
+        if !visited.insert(key) {
+            continue;
+        }
         let entries = std::fs::read_dir(&current).map_err(|error| error.to_string())?;
         for entry in entries.flatten() {
             let path = entry.path();
@@ -87,15 +92,6 @@ pub struct QueueItem {
     pub relative: PathBuf,
     pub output: PathBuf,
     pub status: QueueStatus,
-}
-
-impl QueueItem {
-    pub fn output_name(&self) -> String {
-        self.output
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default()
-    }
 }
 
 /// Reserve one output name per input. Existing files and earlier inputs win;
@@ -309,6 +305,7 @@ fn run_error_detail(error: &RunError) -> String {
         RunError::Backend { detail }
         | RunError::Io { detail, .. }
         | RunError::Encode { detail, .. } => detail.clone(),
+        RunError::OutputExists(path) => format!("output already exists: {}", path.display()),
         RunError::OutputTooLarge { width, height } => {
             format!("result {width}x{height} exceeds the 40 MP limit")
         }

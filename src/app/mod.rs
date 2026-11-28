@@ -224,8 +224,6 @@ pub struct ResultView {
 #[derive(Clone, Debug)]
 pub struct BatchView {
     pub current: Option<usize>,
-    pub total: usize,
-    pub done: usize,
     pub failed: usize,
     pub model_loading: bool,
     pub device: Option<String>,
@@ -352,6 +350,7 @@ impl AppState {
     /// written; model names resolve against the installed `.onnx` files.
     pub fn import_preset(&mut self, text: &str) -> Result<ImportReport, PresetError> {
         let preset = pipeline::preset::parse_preset_lenient(text)?;
+        let enabled_flags = preset.enabled.clone();
         let mut report = ImportReport {
             skipped_preprocess: preset.preprocess.len(),
             unsupported: preset
@@ -366,7 +365,7 @@ impl AppState {
         let mut has_reader = false;
         let mut has_writer = false;
         let mut folder_source: Option<(PathBuf, bool, String)> = None;
-        for node in preset.nodes {
+        for (node, enabled) in preset.nodes.iter().cloned().zip(enabled_flags) {
             match node {
                 PresetNode::FileReader { path, mode } => {
                     if has_reader {
@@ -374,7 +373,7 @@ impl AppState {
                         continue;
                     }
                     has_reader = true;
-                    nodes.push(Node::new(
+                    nodes.push(node_with_enabled(
                         next_id,
                         NodeOptions::Source {
                             path: Some(path),
@@ -382,6 +381,7 @@ impl AppState {
                             recursive: false,
                             mode,
                         },
+                        enabled,
                     ));
                     next_id += 1;
                 }
@@ -397,7 +397,7 @@ impl AppState {
                     has_reader = true;
                     report.folder = true;
                     folder_source = Some((path.clone(), recursive, mode.clone()));
-                    nodes.push(Node::new(
+                    nodes.push(node_with_enabled(
                         next_id,
                         NodeOptions::Source {
                             path: Some(path),
@@ -405,11 +405,16 @@ impl AppState {
                             recursive,
                             mode,
                         },
+                        enabled,
                     ));
                     next_id += 1;
                 }
                 PresetNode::ResizePercent { percent } => {
-                    nodes.push(Node::new(next_id, NodeOptions::Resize { percent }));
+                    nodes.push(node_with_enabled(
+                        next_id,
+                        NodeOptions::Resize { percent },
+                        enabled,
+                    ));
                     next_id += 1;
                 }
                 PresetNode::Upscale { model, tiler, tile } => {
@@ -417,7 +422,7 @@ impl AppState {
                     if !found {
                         report.unresolved_model = Some(model);
                     }
-                    nodes.push(Node::new(
+                    nodes.push(node_with_enabled(
                         next_id,
                         NodeOptions::Upscale {
                             model: Some(resolved),
@@ -427,6 +432,7 @@ impl AppState {
                             },
                             tile: tile.unwrap_or(pipeline::DEFAULT_TILE_SIZE),
                         },
+                        enabled,
                     ));
                     next_id += 1;
                 }
@@ -437,13 +443,14 @@ impl AppState {
                     }
                     has_writer = true;
                     let format = pipeline::OutputFormat::from_path(&path);
-                    nodes.push(Node::new(
+                    nodes.push(node_with_enabled(
                         next_id,
                         NodeOptions::Output {
                             path: Some(path),
                             format,
                             folder: false,
                         },
+                        enabled,
                     ));
                     next_id += 1;
                 }
@@ -453,13 +460,14 @@ impl AppState {
                         continue;
                     }
                     has_writer = true;
-                    nodes.push(Node::new(
+                    nodes.push(node_with_enabled(
                         next_id,
                         NodeOptions::Output {
                             path: Some(path),
                             format,
                             folder: true,
                         },
+                        enabled,
                     ));
                     next_id += 1;
                 }
@@ -489,7 +497,7 @@ impl AppState {
             unsupported: preset
                 .unsupported
                 .into_iter()
-                .map(|node| node.raw)
+                .map(|node| (node.index, node.raw))
                 .collect(),
         };
         if let Some((path, _, _)) = folder_source {
@@ -747,7 +755,6 @@ impl AppState {
                 preview,
             } => {
                 if let Some(batch) = &mut self.batch {
-                    batch.done += 1;
                     batch.current = None;
                 }
                 if let Some(item) = self.queue.get_mut(index) {
@@ -999,6 +1006,9 @@ impl AppState {
     }
 
     pub fn set_recursive(&mut self, recursive: bool) {
+        if self.running.is_some() || self.batch_job.is_some() {
+            return;
+        }
         if self.source_folder().is_some()
             && let Some(node) = self
                 .nodes
@@ -1021,6 +1031,9 @@ impl AppState {
     }
 
     pub fn set_output_format(&mut self, format: pipeline::OutputFormat) {
+        if self.running.is_some() || self.batch_job.is_some() {
+            return;
+        }
         let mut previous_auto = self.auto_output.clone();
         for node in &mut self.nodes {
             if let NodeOptions::Output {
@@ -1091,6 +1104,9 @@ impl AppState {
     }
 
     pub fn set_output_path(&mut self, id: u64, path: PathBuf) {
+        if self.running.is_some() || self.batch_job.is_some() {
+            return;
+        }
         if let Some(node) = self.nodes.iter_mut().find(|node| node.id == id)
             && let NodeOptions::Output {
                 path: node_path, ..
@@ -1213,7 +1229,13 @@ impl AppState {
     }
 }
 
-pub fn default_output_path(source: &Path, format: pipeline::OutputFormat) -> PathBuf {
+pub fn node_with_enabled(id: u64, options: NodeOptions, enabled: bool) -> Node {
+    let mut node = Node::new(id, options);
+    node.enabled = enabled;
+    node
+}
+
+fn default_output_path(source: &Path, format: pipeline::OutputFormat) -> PathBuf {
     let stem = source
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
@@ -1224,6 +1246,7 @@ pub fn default_output_path(source: &Path, format: pipeline::OutputFormat) -> Pat
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
 
     fn state() -> AppState {
         AppState::new(Settings::default())
@@ -1359,6 +1382,50 @@ mod tests {
     }
 
     #[test]
+    fn batch_events_stop_at_the_running_row() {
+        let mut state = state();
+        state.queue = ["a", "b", "c"]
+            .into_iter()
+            .map(|stem| batch::QueueItem {
+                input: PathBuf::from(format!("{stem}.png")),
+                relative: PathBuf::from(format!("{stem}.png")),
+                output: PathBuf::from(format!("out/{stem}.png")),
+                status: batch::QueueStatus::Pending,
+            })
+            .collect();
+        state.batch = Some(BatchView {
+            current: None,
+            failed: 0,
+            model_loading: true,
+            device: None,
+            stage: Stage::Decode,
+            tiles_done: 0,
+            tiles_total: 0,
+            started: Instant::now(),
+            finished: false,
+            cancelled: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        state.apply_batch_event(batch::BatchEvent::FileStarted { index: 0 });
+        state.apply_batch_event(batch::BatchEvent::FileFailed {
+            index: 0,
+            detail: "broken".to_string(),
+        });
+        state.apply_batch_event(batch::BatchEvent::FileStarted { index: 1 });
+        state.apply_batch_event(batch::BatchEvent::Cancelled);
+        assert!(matches!(
+            state.queue[0].status,
+            batch::QueueStatus::Failed(_)
+        ));
+        assert!(matches!(
+            state.queue[1].status,
+            batch::QueueStatus::Cancelled
+        ));
+        assert!(matches!(state.queue[2].status, batch::QueueStatus::Pending));
+        assert!(state.batch.as_ref().unwrap().cancelled);
+    }
+
+    #[test]
     fn unsupported_nodes_survive_import_and_export() {
         let dir = std::env::temp_dir().join(format!("mangascale-extras-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1375,8 +1442,30 @@ mod tests {
         let report = state.import_preset(&preset).unwrap();
         assert_eq!(report.unsupported, vec!["level".to_string()]);
         let exported = state.export_preset_text();
-        assert!(exported.contains("\"level\""));
+        let document: Value = serde_json::from_str(&exported).unwrap();
+        let types: Vec<&str> = document
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|node| node["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(types, vec!["file_reader", "level", "file_writer"]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn import_keeps_a_disabled_node_disabled() {
+        let preset = r#"[
+            {"type":"file_reader","options":{"path":"a.png"},"enabled":false},
+            {"type":"file_writer","options":{"path":"b.png"}}
+        ]"#;
+        let mut state = state();
+        state.import_preset(preset).unwrap();
+        assert!(!state.nodes[0].enabled);
+        assert!(state.nodes[1].enabled);
+        let exported = state.export_preset_text();
+        let document: Value = serde_json::from_str(&exported).unwrap();
+        assert_eq!(document[0]["enabled"], Value::Bool(false));
     }
 
     #[test]

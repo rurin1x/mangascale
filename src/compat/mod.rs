@@ -402,8 +402,8 @@ pub fn host_requirement(manifest: &PluginManifest) -> HostRequirement {
     }
 }
 
-/// Plugins this build can execute. Zero: there is no JavaScript host yet, so a
-/// manifest that parses is classified, not run.
+/// Plugins executed inside the base executable. Worker plugins run in the
+/// optional external Node sidecar, so this stays zero.
 pub fn executed_plugins() -> usize {
     0
 }

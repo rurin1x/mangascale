@@ -54,6 +54,8 @@ pub struct UnsupportedNode {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Preset {
     pub nodes: Vec<PresetNode>,
+    /// `enabled` flags aligned with `nodes`.
+    pub enabled: Vec<bool>,
     /// Nodes kept verbatim but not executed; filled by `parse_preset_lenient`.
     pub unsupported: Vec<UnsupportedNode>,
     /// `preprocess` entries kept verbatim. This build does not run downloads or
@@ -64,7 +66,8 @@ pub struct Preset {
 #[derive(Clone, Debug, Default)]
 pub struct ExportExtras {
     pub preprocess: Vec<Value>,
-    pub unsupported: Vec<Value>,
+    /// Unsupported nodes with their original document index.
+    pub unsupported: Vec<(usize, Value)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -334,6 +337,7 @@ fn parse_document(text: &str, lenient: bool) -> Result<Preset, PresetError> {
     }
 
     let mut nodes = Vec::new();
+    let mut enabled = Vec::new();
     let mut unsupported = Vec::new();
     for (index, raw) in raw_nodes.iter().enumerate() {
         let node = raw.as_object().ok_or(PresetError::NodeNotObject(index))?;
@@ -344,6 +348,18 @@ fn parse_document(text: &str, lenient: bool) -> Result<Preset, PresetError> {
                     index,
                     node_type: "?".to_string(),
                     field: "type",
+                });
+            }
+        };
+        let node_enabled = match node.get("enabled") {
+            None => true,
+            Some(Value::Bool(enabled)) => *enabled,
+            Some(_) => {
+                return Err(PresetError::InvalidField {
+                    index,
+                    node_type,
+                    field: "enabled",
+                    detail: "expected a boolean".to_string(),
                 });
             }
         };
@@ -361,7 +377,10 @@ fn parse_document(text: &str, lenient: bool) -> Result<Preset, PresetError> {
             }
         };
         match parse_node(index, &node_type, options) {
-            Ok(parsed) => nodes.push(parsed),
+            Ok(parsed) => {
+                nodes.push(parsed);
+                enabled.push(node_enabled);
+            }
             Err(error) if lenient && error.is_preservable() => {
                 unsupported.push(UnsupportedNode {
                     index,
@@ -378,6 +397,7 @@ fn parse_document(text: &str, lenient: bool) -> Result<Preset, PresetError> {
 
     Ok(Preset {
         nodes,
+        enabled,
         unsupported,
         preprocess,
     })
@@ -398,7 +418,7 @@ pub fn parse_preset_lenient(text: &str) -> Result<Preset, PresetError> {
 /// preprocess entries from the imported document are appended verbatim.
 pub fn export_preset(nodes: &[Node], extras: &ExportExtras) -> String {
     let mut out = Vec::new();
-    for node in nodes.iter().filter(|node| node.enabled) {
+    for node in nodes {
         let value = match &node.options {
             NodeOptions::Source {
                 path,
@@ -448,7 +468,7 @@ pub fn export_preset(nodes: &[Node], extras: &ExportExtras) -> String {
                     Value::String(
                         match tiler {
                             super::Tiler::Exact => "exact",
-                            super::Tiler::Max => "max",
+                            super::Tiler::Max => "no_tiling",
                         }
                         .to_string(),
                     ),
@@ -484,9 +504,17 @@ pub fn export_preset(nodes: &[Node], extras: &ExportExtras) -> String {
                 }
             }
         };
+        let mut value = value;
+        if let Some(object) = value.as_object_mut() {
+            object.insert("enabled".to_string(), Value::Bool(node.enabled));
+        }
         out.push(value);
     }
-    out.extend(extras.unsupported.iter().cloned());
+    let mut unsupported = extras.unsupported.clone();
+    unsupported.sort_by_key(|(index, _)| *index);
+    for (index, value) in unsupported {
+        out.insert(index.min(out.len()), value);
+    }
     let document = if extras.preprocess.is_empty() {
         Value::Array(out)
     } else {
@@ -648,6 +676,32 @@ mod tests {
         let reopened = parse_preset(&exported).unwrap();
         assert_eq!(reopened.nodes.len(), 3);
         assert_eq!(reopened.nodes[0], original_nodes[0]);
+    }
+
+    #[test]
+    fn whole_image_exports_reference_no_tiling() {
+        let nodes = vec![Node::new(
+            1,
+            NodeOptions::Upscale {
+                model: Some(PathBuf::from("m.onnx")),
+                tiler: super::super::Tiler::Max,
+                tile: 256,
+            },
+        )];
+        let exported = export_preset(&nodes, &ExportExtras::default());
+        let document: Value = serde_json::from_str(&exported).unwrap();
+        assert_eq!(
+            document[0]["options"]["tiler"],
+            Value::String("no_tiling".to_string())
+        );
+        let reopened = parse_preset(&exported).unwrap();
+        assert!(matches!(
+            reopened.nodes[0],
+            PresetNode::Upscale {
+                tiler: PresetTiler::None,
+                ..
+            }
+        ));
     }
 
     #[test]

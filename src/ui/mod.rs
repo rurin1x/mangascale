@@ -40,6 +40,7 @@ actions!(
     ]
 );
 
+const MAX_PRESET_BYTES: u64 = 4 * 1024 * 1024;
 const TILE_SIZES: &[u32] = &[96, 128, 160, 192, 224, 256, 320, 384, 512, 768];
 const RESIZE_STEPS: &[u32] = &[25, 50, 75, 100, 125, 150, 200, 300, 400];
 
@@ -171,6 +172,7 @@ struct Workspace {
     preview_drag: Option<(f32, f32, f32, f32)>,
     queue_selected: Option<usize>,
     batch_poll_task: Option<Task<()>>,
+    plugin_pending: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -222,6 +224,7 @@ impl Workspace {
             preview_drag: None,
             queue_selected: None,
             batch_poll_task: None,
+            plugin_pending: false,
         };
         if let Some(path) = initial_image {
             workspace.load_source(path, cx, true);
@@ -236,7 +239,7 @@ impl Workspace {
     // --- image loading -------------------------------------------------
 
     fn load_source(&mut self, path: PathBuf, cx: &mut Context<Self>, marks_baseline: bool) {
-        if self.state.running.is_some() || self.state.batch_job.is_some() {
+        if self.state.running.is_some() || self.state.batch_job.is_some() || self.plugin_pending {
             self.notice = Some(Notice::Busy);
             cx.notify();
             return;
@@ -288,7 +291,7 @@ impl Workspace {
     }
 
     fn load_folder(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        if self.state.running.is_some() || self.state.batch_job.is_some() {
+        if self.state.running.is_some() || self.state.batch_job.is_some() || self.plugin_pending {
             self.notice = Some(Notice::Busy);
             cx.notify();
             return;
@@ -357,6 +360,9 @@ impl Workspace {
     }
 
     fn pick_folder(&mut self, cx: &mut Context<Self>) {
+        if self.queue_edit_locked(cx) {
+            return;
+        }
         let title = self.strings().pick_folder;
         if let Some(path) = pick_folder_dialog(title) {
             self.load_folder(path, cx);
@@ -382,6 +388,9 @@ impl Workspace {
     }
 
     fn pick_source(&mut self, cx: &mut Context<Self>) {
+        if self.queue_edit_locked(cx) {
+            return;
+        }
         let title = self.strings().pick_image;
         if let Some(path) = pick_image_file(title) {
             self.load_source(path, cx, false);
@@ -398,6 +407,9 @@ impl Workspace {
     }
 
     fn pick_output(&mut self, node_id: u64, current: Option<&PathBuf>, cx: &mut Context<Self>) {
+        if self.queue_edit_locked(cx) {
+            return;
+        }
         let folder = self
             .state
             .nodes
@@ -426,8 +438,17 @@ impl Workspace {
 
     // --- run control ---------------------------------------------------
 
+    fn queue_edit_locked(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.state.running.is_some() || self.state.batch_job.is_some() {
+            self.notice = Some(Notice::Busy);
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
     fn can_run(&self) -> bool {
-        if !self.state.issues.is_empty() || self.state.batch_job.is_some() {
+        if !self.state.issues.is_empty() || self.state.batch_job.is_some() || self.plugin_pending {
             return false;
         }
         if self.state.is_folder_source() {
@@ -445,7 +466,9 @@ impl Workspace {
             self.start_batch_run(None, cx);
             return;
         }
-        if self.state.running.is_some() || self.state.batch_job.is_some() {
+        if self.state.running.is_some() || self.state.batch_job.is_some() || self.plugin_pending {
+            self.notice = Some(Notice::Busy);
+            cx.notify();
             return;
         }
         // The DLL may have appeared after startup; a run retries the lookup.
@@ -478,13 +501,14 @@ impl Workspace {
     }
 
     fn start_batch_run(&mut self, indices: Option<Vec<usize>>, cx: &mut Context<Self>) {
-        if self.state.batch_job.is_some() {
+        if self.state.batch_job.is_some() || self.plugin_pending {
+            self.notice = Some(Notice::Busy);
+            cx.notify();
             return;
         }
         self.runtime = inference::runtime_status();
         match self.state.batch_request(indices) {
             Ok(request) if !request.items.is_empty() => {
-                let total = request.items.len();
                 for (index, _, _) in &request.items {
                     if let Some(item) = self.state.queue.get_mut(*index) {
                         item.status = app::batch::QueueStatus::Pending;
@@ -494,8 +518,6 @@ impl Workspace {
                 let cancel = Arc::clone(&job.cancel);
                 self.state.batch = Some(app::BatchView {
                     current: None,
-                    total,
-                    done: 0,
                     failed: 0,
                     model_loading: true,
                     device: None,
@@ -552,7 +574,7 @@ impl Workspace {
                     .timer(Duration::from_millis(40))
                     .await;
                 let Ok(done) = this.update(cx, |workspace, cx| {
-                    workspace.drain_batch_events(cx);
+                    workspace.drain_batch_events();
                     cx.notify();
                     workspace.state.batch_job.is_none()
                 }) else {
@@ -566,7 +588,7 @@ impl Workspace {
         self.batch_poll_task = Some(task);
     }
 
-    fn drain_batch_events(&mut self, cx: &mut Context<Self>) {
+    fn drain_batch_events(&mut self) {
         let mut finished = false;
         let mut disconnected = false;
         let mut events = Vec::new();
@@ -590,10 +612,6 @@ impl Workspace {
                 self.result_preview = Some(render_image(preview));
                 self.preview_tab = PreviewTab::Result;
                 self.queue_selected = Some(*index);
-                if let Some(item) = self.state.queue.get(*index) {
-                    let input = item.input.clone();
-                    self.load_queue_preview(input, cx);
-                }
             }
             finished |= self.state.apply_batch_event(event);
         }
@@ -738,9 +756,13 @@ impl Workspace {
             return;
         };
         let text = self.state.export_preset_text();
-        let write = std::fs::write(&path, text);
+        let temp = crate::fsutil::temp_path(&path);
+        let write =
+            std::fs::write(&temp, text).and_then(|_| crate::fsutil::replace_file(&temp, &path));
         if write.is_ok() {
             self.state.mark_preset_saved();
+        } else {
+            let _ = std::fs::remove_file(&temp);
         }
         self.notice = Some(match write {
             Ok(()) => Notice::PresetSaved(path),
@@ -750,7 +772,7 @@ impl Workspace {
     }
 
     fn import_preset(&mut self, cx: &mut Context<Self>) {
-        if self.state.running.is_some() || self.state.batch_job.is_some() {
+        if self.state.running.is_some() || self.state.batch_job.is_some() || self.plugin_pending {
             self.notice = Some(Notice::Busy);
             cx.notify();
             return;
@@ -759,7 +781,6 @@ impl Workspace {
         let Some(path) = pick_preset_file(title) else {
             return;
         };
-        const MAX_PRESET_BYTES: u64 = 4 * 1024 * 1024;
         if std::fs::metadata(&path).map(|data| data.len()).unwrap_or(0) > MAX_PRESET_BYTES {
             self.notice = Some(Notice::FileTooLarge(path));
             cx.notify();
@@ -821,7 +842,7 @@ impl Workspace {
     }
 
     fn apply_plugin(&mut self, cx: &mut Context<Self>) {
-        if self.state.running.is_some() || self.state.batch_job.is_some() {
+        if self.state.running.is_some() || self.state.batch_job.is_some() || self.plugin_pending {
             self.notice = Some(Notice::Busy);
             cx.notify();
             return;
@@ -830,6 +851,16 @@ impl Workspace {
             return;
         };
         let manifest_path = absolute_path(&manifest_path);
+        let manifest_size = std::fs::metadata(&manifest_path)
+            .map(|data| data.len())
+            .unwrap_or(0);
+        if manifest_size > compat::MAX_MANIFEST_BYTES as u64 {
+            self.notice = Some(Notice::PluginFailed(ManifestError::TooLarge(
+                manifest_size as usize,
+            )));
+            cx.notify();
+            return;
+        }
         let bytes = match std::fs::read(&manifest_path) {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -888,6 +919,17 @@ impl Workspace {
             .map(Path::to_path_buf)
             .unwrap_or_default();
         let host_dir = host.parent().map(Path::to_path_buf).unwrap_or_default();
+        if [&plugin_dir, &host_dir, &temp]
+            .iter()
+            .any(|path| path.to_string_lossy().chars().any(|c| c == ',' || c == '*'))
+        {
+            let _ = std::fs::remove_dir_all(&temp);
+            self.notice = Some(Notice::PluginRunFailed(
+                "plugin, host or temporary path contains ',' or '*', which Node's permission list cannot encode".to_string(),
+            ));
+            cx.notify();
+            return;
+        }
         let node = std::env::var("MANGASCALE_NODE").unwrap_or_else(|_| "node".to_string());
         let name = manifest.name.clone();
         let args = vec![
@@ -902,13 +944,23 @@ impl Workspace {
             config_path.to_string_lossy().into_owned(),
             output_path.to_string_lossy().into_owned(),
         ];
+        self.plugin_pending = true;
         self.notice = None;
         cx.notify();
         let task = cx.background_spawn(async move {
             let output = std::process::Command::new(node).args(&args).output();
             let result = match output {
                 Ok(output) if output.status.success() => {
-                    std::fs::read_to_string(&output_path).map_err(|error| error.to_string())
+                    let size = std::fs::metadata(&output_path)
+                        .map(|data| data.len())
+                        .unwrap_or(0);
+                    if size > MAX_PRESET_BYTES {
+                        Err(format!(
+                            "plugin config is {size} bytes; the limit is {MAX_PRESET_BYTES}"
+                        ))
+                    } else {
+                        std::fs::read_to_string(&output_path).map_err(|error| error.to_string())
+                    }
                 }
                 Ok(output) => {
                     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -936,6 +988,12 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |workspace, cx| {
+                workspace.plugin_pending = false;
+                if workspace.state.running.is_some() || workspace.state.batch_job.is_some() {
+                    workspace.notice = Some(Notice::Busy);
+                    cx.notify();
+                    return;
+                }
                 match result {
                     Ok(text) => match workspace.state.import_preset(&text) {
                         Ok(report) => {
@@ -1628,6 +1686,13 @@ impl Workspace {
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.preview_tab = PreviewTab::Source;
+                                if let Some(input) = this
+                                    .queue_selected
+                                    .and_then(|index| this.state.queue.get(index))
+                                    .map(|item| item.input.clone())
+                                {
+                                    this.load_queue_preview(input, cx);
+                                }
                                 cx.notify();
                             })),
                     )

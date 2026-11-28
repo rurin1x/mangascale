@@ -176,6 +176,7 @@ pub enum RunError {
     Backend { detail: String },
     Encode { path: PathBuf, detail: String },
     Io { path: PathBuf, detail: String },
+    OutputExists(PathBuf),
     OutputTooLarge { width: u32, height: u32 },
 }
 
@@ -299,6 +300,29 @@ pub fn run(
     progress: ProgressFn<'_>,
     cancel: &AtomicBool,
 ) -> Result<RunOutcome, RunError> {
+    run_with_policy(nodes, source, backend, progress, cancel, true)
+}
+
+/// Queue entries reserve their output names at scan time. A file that appears
+/// after planning must fail the item instead of being replaced.
+pub fn run_preserving_existing(
+    nodes: &[Node],
+    source: &RgbImage,
+    backend: &mut dyn UpscaleBackend,
+    progress: ProgressFn<'_>,
+    cancel: &AtomicBool,
+) -> Result<RunOutcome, RunError> {
+    run_with_policy(nodes, source, backend, progress, cancel, false)
+}
+
+fn run_with_policy(
+    nodes: &[Node],
+    source: &RgbImage,
+    backend: &mut dyn UpscaleBackend,
+    progress: ProgressFn<'_>,
+    cancel: &AtomicBool,
+    overwrite: bool,
+) -> Result<RunOutcome, RunError> {
     let started = Instant::now();
     let issues = validate(nodes);
     if !issues.is_empty() {
@@ -352,6 +376,9 @@ pub fn run(
                 progress(Progress::Stage(Stage::Write));
                 if cancel.load(Ordering::Relaxed) {
                     return Err(RunError::Cancelled);
+                }
+                if !overwrite && path.exists() {
+                    return Err(RunError::OutputExists(path.clone()));
                 }
                 save_image(&image, path, *format)?;
                 written = Some((path.clone(), image.width(), image.height()));
@@ -596,6 +623,42 @@ mod tests {
         let saved = image::open(&output).unwrap().to_rgb8();
         let pixel = saved.get_pixel(0, 0);
         assert_eq!(pixel.0, [118, 118, 118]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn preserving_existing_output_refuses_to_replace_it() {
+        let dir = temp_dir();
+        let input = dir.join("in.png");
+        let output = dir.join("out.png");
+        let image = RgbImage::from_pixel(1, 1, image::Rgb([1, 2, 3]));
+        image.save(&input).unwrap();
+        std::fs::write(&output, b"old").unwrap();
+        let nodes = vec![
+            Node::new(
+                1,
+                NodeOptions::Source {
+                    path: Some(input),
+                    folder: false,
+                    recursive: false,
+                    mode: "rgb".to_string(),
+                },
+            ),
+            Node::new(
+                2,
+                NodeOptions::Output {
+                    path: Some(output.clone()),
+                    format: OutputFormat::Png,
+                    folder: false,
+                },
+            ),
+        ];
+        let mut backend = PassthroughBackend;
+        let cancel = AtomicBool::new(false);
+        let error = run_preserving_existing(&nodes, &image, &mut backend, &mut |_| {}, &cancel)
+            .unwrap_err();
+        assert_eq!(error, RunError::OutputExists(output.clone()));
+        assert_eq!(std::fs::read(&output).unwrap(), b"old");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

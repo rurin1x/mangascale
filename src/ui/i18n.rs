@@ -260,6 +260,7 @@ pub struct Strings {
     pub error_backend: &'static str,
     pub error_encode: &'static str,
     pub error_io: &'static str,
+    pub error_output_exists: &'static str,
     pub error_too_large: &'static str,
     pub error_runtime: &'static str,
     pub error_missing_model_file: &'static str,
@@ -425,6 +426,7 @@ pub const EN: Strings = Strings {
     error_backend: "The model failed.",
     error_encode: "Could not write the result.",
     error_io: "File error.",
+    error_output_exists: "Output already exists; not overwriting:",
     error_too_large: "The result is too large for this build.",
     error_runtime: "ONNX Runtime is unavailable.",
     error_missing_model_file: "The model file is missing.",
@@ -590,6 +592,7 @@ pub const RU: Strings = Strings {
     error_backend: "Модель не отработала.",
     error_encode: "Не удалось записать результат.",
     error_io: "Ошибка файла.",
+    error_output_exists: "Файл уже существует, перезапись отменена:",
     error_too_large: "Результат слишком велик для этой сборки.",
     error_runtime: "ONNX Runtime недоступен.",
     error_missing_model_file: "Файл модели отсутствует.",
@@ -644,6 +647,9 @@ pub fn run_error_text(locale: Locale, error: &RunError) -> String {
         }
         RunError::Io { path, detail } => {
             format!("{} {} — {detail}", text.error_io, path.display())
+        }
+        RunError::OutputExists(path) => {
+            format!("{} {}", text.error_output_exists, path.display())
         }
         RunError::OutputTooLarge { width, height } => {
             format!("{} {width}×{height}", text.error_too_large)
