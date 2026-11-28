@@ -120,11 +120,16 @@ write, but Node does not restrict network access or the globals available to
 worker code. Run only trusted plugin code; page plugins remain limited to the
 optional browser host.
 
-The upstream example manifest ships a stale pin: it declares
-`sha384-KUpShL2J…`, while the kept entry hashes to `sha384-SiCVbZBr…`. The host
-rejects it, as the reference loader does. The live test used a copy of the same
-unchanged `.js` with the manifest's integrity corrected (the original manifest
-is kept as the fail-closed fixture). Reproduce the host alone with:
+The live check used the source example unchanged:
+`examples/writer-suffix/manifest.json` has no integrity pin and its
+`writer-suffix.js` is byte-identical to the reference. The generated public copy
+`.omp/references/reline-web-v2/public/plugins/examples/writer-suffix/plugin.json`
+instead carries a stale pin (`sha384-KUpShL2J…`, while the entry hashes to
+`sha384-SiCVbZBr…`); running that copy exits 1 with
+`plugin host: entry does not match the manifest integrity`. The public copy is
+the fail-closed negative fixture; `tests/fixtures/plugins/writer-suffix.json`
+keeps the same pinned manifest for manifest parsing. Reproduce the host alone
+with:
 
 ```
 node compat-host/run.mjs <plugin.json> <config-in.json> <config-out.json>
