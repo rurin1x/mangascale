@@ -436,21 +436,19 @@ impl Upscaler {
                 ),
             });
         }
-        let mut planar = data.to_vec();
-        // Convert planar NCHW to interleaved RGB.
-        let mut interleaved = vec![0.0f32; (out_width as usize) * (out_height as usize) * 3];
+        // Convert planar NCHW to interleaved RGB without copying the tensor
+        // slice first: the output value stays alive until this returns.
+        let plane = (out_width as usize) * (out_height as usize);
+        let mut interleaved = vec![0.0f32; plane * 3];
         for channel in 0..3usize {
+            let channel_base = channel * plane;
             for y in 0..out_height as usize {
+                let row = y * out_width as usize;
                 for x in 0..out_width as usize {
-                    let from = channel * (out_width as usize) * (out_height as usize)
-                        + y * (out_width as usize)
-                        + x;
-                    let to = (y * out_width as usize + x) * 3 + channel;
-                    interleaved[to] = planar[from];
+                    interleaved[(row + x) * 3 + channel] = data[channel_base + row + x];
                 }
             }
         }
-        planar.clear();
         Ok((out_width, out_height, interleaved))
     }
 }
