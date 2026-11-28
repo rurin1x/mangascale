@@ -34,7 +34,7 @@ exact tiling in the reference runner and in MangaScale. On 320x224 and
 to 51.6 dB); sampled tile seams differ by at most 1-2/255, i.e. rounding level.
 
 A second check used the official Real-ESRGAN x4plus checkpoint (RRDBNet, 23
-blocks, FP32; project and released weights BSD-3-Clause, Copyright (c) 2021
+blocks, FP32; the Real-ESRGAN project is BSD-3-Clause, Copyright (c) 2021
 Xintao Wang), exported to ONNX with opset 17 and dynamic height/width. On the
 320x224 fixture with one 512 px exact tile, the FP32 CUDA output differs from
 the official PyTorch implementation by at most 3/255 per channel (mean 0.017,
