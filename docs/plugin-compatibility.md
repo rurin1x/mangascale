@@ -33,6 +33,14 @@ exact tiling in the reference runner and in MangaScale. On 320x224 and
 1600x1200 inputs the 4x outputs differ by at most 2/255 per channel (PSNR 51.1
 to 51.6 dB); sampled tile seams differ by at most 1-2/255, i.e. rounding level.
 
+A second check used the official Real-ESRGAN x4plus checkpoint (RRDBNet, 23
+blocks, FP32; project and released weights BSD-3-Clause, Copyright (c) 2021
+Xintao Wang), exported to ONNX with opset 17 and dynamic height/width. On the
+320x224 fixture with one 512 px exact tile, the FP32 CUDA output differs from
+the official PyTorch implementation by at most 3/255 per channel (mean 0.017,
+PSNR 65.6 dB). Weights are not bundled in the repository or release; the user
+supplies a licensed `.onnx` model.
+
 ## Plugin manifests
 
 `compat::parse_manifest` accepts the reference schema: id, name, semantic
@@ -99,7 +107,9 @@ protocol today.
 ## Honest limits
 
 - One image at a time; PNG and JPEG only.
-- Three-channel models only; FP32 only; the model defines the scale.
+- Three-channel models only; FP32 only; the model defines the scale. Only the
+  two architectures above were verified end to end; other graphs need their own
+  operator-export and output check.
 - Exact and whole-image tiling; fixed 32 px overlap. Source images are checked
   from their header and both sources and results larger than 40 MP are refused
   before an image buffer is allocated.
