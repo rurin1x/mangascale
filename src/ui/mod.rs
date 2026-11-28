@@ -269,6 +269,14 @@ impl Workspace {
                 if workspace.load_generation != generation {
                     return;
                 }
+                if workspace.state.batch_job.is_some()
+                    || workspace.state.running.is_some()
+                    || workspace.plugin_pending
+                {
+                    workspace.loading_image = false;
+                    cx.notify();
+                    return;
+                }
                 workspace.loading_image = false;
                 match result {
                     Ok((image, preview)) => {
@@ -342,6 +350,14 @@ impl Workspace {
             let result = task.await;
             this.update(cx, |workspace, cx| {
                 if workspace.load_generation != generation {
+                    return;
+                }
+                if workspace.state.batch_job.is_some()
+                    || workspace.state.running.is_some()
+                    || workspace.plugin_pending
+                {
+                    workspace.loading_image = false;
+                    cx.notify();
                     return;
                 }
                 workspace.loading_image = false;
@@ -756,6 +772,11 @@ impl Workspace {
             return;
         };
         let text = self.state.export_preset_text();
+        if text.len() as u64 > MAX_PRESET_BYTES {
+            self.notice = Some(Notice::FileTooLarge(path));
+            cx.notify();
+            return;
+        }
         let temp = crate::fsutil::temp_path(&path);
         let write =
             std::fs::write(&temp, text).and_then(|_| crate::fsutil::replace_file(&temp, &path));

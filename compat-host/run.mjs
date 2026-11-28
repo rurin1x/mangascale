@@ -4,7 +4,7 @@
 // available. The plugin runs in a resource-limited worker and sees only the
 // config it is handed, matching the reference worker tier.
 import { createHash } from "node:crypto";
-import { readFile, realpath, rename, writeFile } from "node:fs/promises";
+import { readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
@@ -52,13 +52,19 @@ function fail(message) {
   process.exit(1);
 }
 
+async function readBounded(path, limit, label) {
+  const info = await stat(path).catch(() => null);
+  if (!info || !info.isFile()) fail(`${label} is not a regular file`);
+  if (info.size > limit) fail(`${label} exceeds ${limit} bytes`);
+  return readFile(path);
+}
+
 async function main() {
   const [manifestPath, configPath, outputPath] = process.argv.slice(2);
   if (!manifestPath || !configPath || !outputPath) {
     fail("usage: run.mjs <manifest.json> <config-in.json> <config-out.json>");
   }
-  const manifestBytes = await readFile(manifestPath);
-  if (manifestBytes.length > MANIFEST_LIMIT) fail("manifest exceeds 64 KiB");
+  const manifestBytes = await readBounded(manifestPath, MANIFEST_LIMIT, "manifest");
   let manifest;
   try { manifest = JSON.parse(manifestBytes.toString("utf8")); }
   catch (error) { fail(`manifest is not JSON: ${error.message}`); }
@@ -76,16 +82,14 @@ async function main() {
   if (inside.startsWith(`..${sep}`) || inside === ".." || isAbsolute(inside)) {
     fail("entry escapes the plugin directory");
   }
-  const entryBytes = await readFile(entryReal);
-  if (entryBytes.length > ENTRY_LIMIT) fail("entry exceeds 1 MiB");
+  const entryBytes = await readBounded(entryReal, ENTRY_LIMIT, "entry");
   if (typeof manifest.integrity === "string") {
     const match = /^sha384-([A-Za-z0-9+/]{64})$/.exec(manifest.integrity);
     if (!match) fail("integrity must be sha384-<64 base64 characters>");
     const digest = createHash("sha384").update(entryBytes).digest("base64");
     if (digest !== match[1]) fail("entry does not match the manifest integrity");
   }
-  const configBytes = await readFile(configPath);
-  if (configBytes.length > CONFIG_LIMIT) fail("config exceeds 4 MiB");
+  const configBytes = await readBounded(configPath, CONFIG_LIMIT, "config");
   const parsed = JSON.parse(configBytes.toString("utf8"));
   const config = Array.isArray(parsed) ? { nodes: parsed } : parsed;
 

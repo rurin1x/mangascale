@@ -351,6 +351,7 @@ impl AppState {
     pub fn import_preset(&mut self, text: &str) -> Result<ImportReport, PresetError> {
         let preset = pipeline::preset::parse_preset_lenient(text)?;
         let enabled_flags = preset.enabled.clone();
+        let raw_indices = preset.indices.clone();
         let mut report = ImportReport {
             skipped_preprocess: preset.preprocess.len(),
             unsupported: preset
@@ -365,7 +366,15 @@ impl AppState {
         let mut has_reader = false;
         let mut has_writer = false;
         let mut folder_source: Option<(PathBuf, bool, String)> = None;
-        for (node, enabled) in preset.nodes.iter().cloned().zip(enabled_flags) {
+        let mut kept_indices = Vec::new();
+        for ((node, enabled), raw_index) in preset
+            .nodes
+            .iter()
+            .cloned()
+            .zip(enabled_flags)
+            .zip(raw_indices)
+        {
+            let before = nodes.len();
             match node {
                 PresetNode::FileReader { path, mode } => {
                     if has_reader {
@@ -472,6 +481,9 @@ impl AppState {
                     next_id += 1;
                 }
             }
+            if nodes.len() > before {
+                kept_indices.push(raw_index);
+            }
         }
         if nodes.is_empty() {
             return Err(PresetError::NoNodes);
@@ -497,7 +509,13 @@ impl AppState {
             unsupported: preset
                 .unsupported
                 .into_iter()
-                .map(|node| (node.index, node.raw))
+                .map(|node| {
+                    let position = kept_indices
+                        .iter()
+                        .filter(|index| **index < node.index)
+                        .count();
+                    (position, node.raw)
+                })
                 .collect(),
         };
         if let Some((path, _, _)) = folder_source {
@@ -577,14 +595,11 @@ impl AppState {
             });
         };
         let scan = batch::scan_folder(&source, recursive)?;
-        let (mut output, format, mut folder) =
+        let (mut output, format, _folder) =
             self.output_folder()
                 .unwrap_or((PathBuf::new(), pipeline::OutputFormat::Png, true));
         if output.as_os_str().is_empty() {
             output = batch::default_output_dir(&source);
-        }
-        if !folder {
-            let _ = &mut folder;
         }
         let truncated = scan.truncated;
         let queue = batch::plan_queue(&source, scan.files, &output, recursive, format);
@@ -1451,6 +1466,31 @@ mod tests {
             .collect();
         assert_eq!(types, vec!["file_reader", "level", "file_writer"]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn duplicate_reader_keeps_unknown_nodes_before_the_writer() {
+        let dir =
+            std::env::temp_dir().join(format!("mangascale-duplicates-{}", std::process::id()));
+        let preset = serde_json::json!([
+            {"type": "file_reader", "options": {"path": dir.join("a.png")}},
+            {"type": "file_reader", "options": {"path": dir.join("b.png")}},
+            {"type": "level", "options": {"gamma": 1.2}},
+            {"type": "file_writer", "options": {"path": dir.join("out.png")}}
+        ])
+        .to_string();
+        let mut state = state();
+        let report = state.import_preset(&preset).unwrap();
+        assert_eq!(report.skipped_nodes, 1);
+        let exported = state.export_preset_text();
+        let document: Value = serde_json::from_str(&exported).unwrap();
+        let types: Vec<&str> = document
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|node| node["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(types, vec!["file_reader", "level", "file_writer"]);
     }
 
     #[test]

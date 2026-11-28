@@ -56,6 +56,8 @@ pub struct Preset {
     pub nodes: Vec<PresetNode>,
     /// `enabled` flags aligned with `nodes`.
     pub enabled: Vec<bool>,
+    /// Original document indices aligned with `nodes`.
+    pub indices: Vec<usize>,
     /// Nodes kept verbatim but not executed; filled by `parse_preset_lenient`.
     pub unsupported: Vec<UnsupportedNode>,
     /// `preprocess` entries kept verbatim. This build does not run downloads or
@@ -256,14 +258,15 @@ fn parse_node(
             let tile = field(options, "exact_tiler_size")
                 .or_else(|| field(options, "tile"))
                 .map(|value| {
+                    let minimum = if tiler == PresetTiler::Exact { 65 } else { 16 };
                     value
                         .as_u64()
-                        .filter(|size| (16..=8192).contains(size))
+                        .filter(|size| (minimum..=8192).contains(size))
                         .map(|size| size as u32)
                         .ok_or_else(|| {
                             invalid(
                                 "exact_tiler_size",
-                                "expected a tile size from 16 to 8192".to_string(),
+                                format!("expected a tile size from {minimum} to 8192"),
                             )
                         })
                 })
@@ -338,6 +341,7 @@ fn parse_document(text: &str, lenient: bool) -> Result<Preset, PresetError> {
 
     let mut nodes = Vec::new();
     let mut enabled = Vec::new();
+    let mut indices = Vec::new();
     let mut unsupported = Vec::new();
     for (index, raw) in raw_nodes.iter().enumerate() {
         let node = raw.as_object().ok_or(PresetError::NodeNotObject(index))?;
@@ -380,6 +384,7 @@ fn parse_document(text: &str, lenient: bool) -> Result<Preset, PresetError> {
             Ok(parsed) => {
                 nodes.push(parsed);
                 enabled.push(node_enabled);
+                indices.push(index);
             }
             Err(error) if lenient && error.is_preservable() => {
                 unsupported.push(UnsupportedNode {
@@ -398,6 +403,7 @@ fn parse_document(text: &str, lenient: bool) -> Result<Preset, PresetError> {
     Ok(Preset {
         nodes,
         enabled,
+        indices,
         unsupported,
         preprocess,
     })
@@ -702,6 +708,22 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn rejects_an_exact_tile_too_small_for_the_overlap() {
+        let text =
+            r#"[{"type":"upscale","options":{"model":"m","tiler":"exact","exact_tiler_size":16}}]"#;
+        let error = parse_preset(text).unwrap_err();
+        assert!(matches!(
+            error,
+            PresetError::InvalidField {
+                field: "exact_tiler_size",
+                ..
+            }
+        ));
+        let whole = r#"[{"type":"upscale","options":{"model":"m","tiler":"no_tiling","exact_tiler_size":16}}]"#;
+        assert!(parse_preset(whole).is_ok());
     }
 
     #[test]

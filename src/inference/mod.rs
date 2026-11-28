@@ -493,9 +493,9 @@ impl UpscaleBackend for Upscaler {
         }
         let tile = match tiler {
             Tiler::Exact => tile,
-            Tiler::Max => tile.max(width + 10).max(height + 10),
+            Tiler::Max => width.max(height) + 1,
         };
-        if tile <= TILE_OVERLAP * 2 {
+        if tiler == Tiler::Exact && tile <= TILE_OVERLAP * 2 {
             return Err(RunError::Backend {
                 detail: format!("tile size {tile} must exceed 64 px"),
             });
@@ -506,6 +506,12 @@ impl UpscaleBackend for Upscaler {
         let total = (x_segments.len() * y_segments.len()) as u32;
         let mut done = 0u32;
         progress(Progress::Tiles { done, total });
+
+        if total == 1 {
+            let (out_width, out_height, data) = self.run_tile(input)?;
+            progress(Progress::Tiles { done: 1, total });
+            return rgb_from_float(data, out_width, out_height);
+        }
 
         let mut result = TileBlender::new(width * scale, height * scale, 3, Axis::Y);
         for y_segment in &y_segments {
@@ -548,24 +554,25 @@ impl UpscaleBackend for Upscaler {
             );
         }
 
-        let data = result.into_data();
-        let out_width = width * scale;
-        let out_height = height * scale;
-        let mut bytes = vec![0u8; (out_width as usize) * (out_height as usize) * 3];
-        for (target, source) in bytes
-            .as_chunks_mut::<3>()
-            .0
-            .iter_mut()
-            .zip(data.as_chunks::<3>().0)
-        {
-            for channel in 0..3 {
-                target[channel] = (source[channel].clamp(0.0, 1.0) * 255.0).round() as u8;
-            }
-        }
-        RgbImage::from_raw(out_width, out_height, bytes).ok_or_else(|| RunError::Backend {
-            detail: "the result buffer has the wrong size".to_string(),
-        })
+        rgb_from_float(result.into_data(), width * scale, height * scale)
     }
+}
+
+fn rgb_from_float(data: Vec<f32>, width: u32, height: u32) -> Result<RgbImage, RunError> {
+    let mut bytes = vec![0u8; (width as usize) * (height as usize) * 3];
+    for (target, source) in bytes
+        .as_chunks_mut::<3>()
+        .0
+        .iter_mut()
+        .zip(data.as_chunks::<3>().0)
+    {
+        for channel in 0..3 {
+            target[channel] = (source[channel].clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+    }
+    RgbImage::from_raw(width, height, bytes).ok_or_else(|| RunError::Backend {
+        detail: "the result buffer has the wrong size".to_string(),
+    })
 }
 
 #[cfg(test)]

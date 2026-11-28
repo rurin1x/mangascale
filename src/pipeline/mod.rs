@@ -380,7 +380,7 @@ fn run_with_policy(
                 if !overwrite && path.exists() {
                     return Err(RunError::OutputExists(path.clone()));
                 }
-                save_image(&image, path, *format)?;
+                save_image_with_policy(&image, path, *format, overwrite)?;
                 written = Some((path.clone(), image.width(), image.height()));
                 // A writer closes the chain: later nodes would change an image
                 // that is already on disk, and the preview would stop matching
@@ -404,6 +404,15 @@ fn run_with_policy(
 /// Encode to a sibling temporary file and move it into place, so a failure
 /// never leaves a half-written result behind.
 pub fn save_image(image: &RgbImage, path: &Path, format: OutputFormat) -> Result<(), RunError> {
+    save_image_with_policy(image, path, format, true)
+}
+
+fn save_image_with_policy(
+    image: &RgbImage,
+    path: &Path,
+    format: OutputFormat,
+    overwrite: bool,
+) -> Result<(), RunError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -462,13 +471,30 @@ pub fn save_image(image: &RgbImage, path: &Path, format: OutputFormat) -> Result
         let _ = std::fs::remove_file(&temp);
         return Err(error);
     }
-    crate::fsutil::replace_file(&temp, path).map_err(|error| {
-        let _ = std::fs::remove_file(&temp);
-        RunError::Io {
-            path: path.to_path_buf(),
-            detail: error.to_string(),
+    if overwrite {
+        crate::fsutil::replace_file(&temp, path).map_err(|error| {
+            let _ = std::fs::remove_file(&temp);
+            RunError::Io {
+                path: path.to_path_buf(),
+                detail: error.to_string(),
+            }
+        })?;
+    } else {
+        // A hard link publishes only if the name is still free. Unlike a
+        // rename, it cannot replace a file that appeared after planning.
+        if let Err(error) = std::fs::hard_link(&temp, path) {
+            let _ = std::fs::remove_file(&temp);
+            return if error.kind() == std::io::ErrorKind::AlreadyExists || path.exists() {
+                Err(RunError::OutputExists(path.to_path_buf()))
+            } else {
+                Err(RunError::Io {
+                    path: path.to_path_buf(),
+                    detail: error.to_string(),
+                })
+            };
         }
-    })?;
+        let _ = std::fs::remove_file(&temp);
+    }
     Ok(())
 }
 
@@ -657,6 +683,9 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let error = run_preserving_existing(&nodes, &image, &mut backend, &mut |_| {}, &cancel)
             .unwrap_err();
+        assert_eq!(error, RunError::OutputExists(output.clone()));
+        assert_eq!(std::fs::read(&output).unwrap(), b"old");
+        let error = save_image_with_policy(&image, &output, OutputFormat::Png, false).unwrap_err();
         assert_eq!(error, RunError::OutputExists(output.clone()));
         assert_eq!(std::fs::read(&output).unwrap(), b"old");
         std::fs::remove_dir_all(&dir).unwrap();

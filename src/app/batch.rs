@@ -261,7 +261,13 @@ pub fn start_batch(request: BatchRequest) -> BatchJob {
                         progress: event,
                     });
                 };
-                match pipeline::run(&nodes, &image, &mut upscaler, &mut progress, &worker_cancel) {
+                match pipeline::run_preserving_existing(
+                    &nodes,
+                    &image,
+                    &mut upscaler,
+                    &mut progress,
+                    &worker_cancel,
+                ) {
                     Ok(outcome) => {
                         done += 1;
                         let preview = downscale(&outcome.image, 1600);
