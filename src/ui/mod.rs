@@ -19,6 +19,7 @@ use image::{Frame, RgbImage, RgbaImage};
 
 use crate::app::settings::{self, LanguageChoice, Settings};
 use crate::app::{self, AppState, Failure};
+use crate::compat::{self, HostRequirement, ManifestError};
 use crate::inference::{self, DeviceChoice, RuntimeStatus};
 use crate::pipeline::{self, Node, NodeKind, NodeOptions, OutputFormat, Stage, Tiler};
 use i18n::{Locale, Strings, strings};
@@ -121,6 +122,8 @@ enum Notice {
     SaveFailed(pipeline::RunError),
     Imported(app::ImportReport),
     PresetFailed(crate::pipeline::preset::PresetError),
+    Plugin { name: String, host: HostRequirement },
+    PluginFailed(ManifestError),
 }
 
 struct Workspace {
@@ -437,6 +440,32 @@ impl Workspace {
             }
             Err(error) => self.notice = Some(Notice::PresetFailed(error)),
         }
+        cx.notify();
+    }
+
+    fn check_plugin(&mut self, cx: &mut Context<Self>) {
+        let title = self.strings().check_plugin;
+        let Some(path) = pick_plugin_manifest(title) else {
+            return;
+        };
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) => {
+                self.notice = Some(Notice::Settings(error.to_string()));
+                cx.notify();
+                return;
+            }
+        };
+        self.notice = Some(match compat::parse_manifest(&text) {
+            Ok(manifest) => {
+                let host = compat::host_requirement(&manifest);
+                Notice::Plugin {
+                    name: manifest.name,
+                    host,
+                }
+            }
+            Err(error) => Notice::PluginFailed(error),
+        });
         cx.notify();
     }
 
@@ -1858,12 +1887,26 @@ impl Workspace {
             )
             .child(self.field(t.preset))
             .child(
-                button(t.import_preset, false, true)
-                    .id("import-preset")
-                    .hover(|style| style.border_color(rgb(theme::PRIMARY)))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.import_preset(cx);
-                    })),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        button(t.import_preset, false, true)
+                            .id("import-preset")
+                            .hover(|style| style.border_color(rgb(theme::PRIMARY)))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.import_preset(cx);
+                            })),
+                    )
+                    .child(
+                        button(t.check_plugin, false, true)
+                            .id("check-plugin")
+                            .hover(|style| style.border_color(rgb(theme::PRIMARY)))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.check_plugin(cx);
+                            })),
+                    ),
             )
             .child(self.field(t.model))
             .child(
@@ -1929,6 +1972,19 @@ impl Workspace {
                 Some(text)
             }
             Some(Notice::PresetFailed(error)) => Some(i18n::preset_error_text(self.locale, error)),
+            Some(Notice::Plugin { name, host }) => Some(format!(
+                "{} {} · {} {} · {}",
+                t.plugin_manifest_ok,
+                name,
+                t.plugin_requires,
+                i18n::host_text(self.locale, *host),
+                t.plugin_not_running
+            )),
+            Some(Notice::PluginFailed(error)) => Some(format!(
+                "{} {}",
+                t.plugin_manifest_error,
+                i18n::manifest_error_text(self.locale, error)
+            )),
             None => None,
         };
         let left = failure
@@ -2077,6 +2133,19 @@ fn pick_image_file(title: &str) -> Option<PathBuf> {
 
 #[cfg(not(windows))]
 fn pick_image_file(_title: &str) -> Option<PathBuf> {
+    None
+}
+
+#[cfg(windows)]
+fn pick_plugin_manifest(title: &str) -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title(title)
+        .add_filter("Plugin manifest", &["json"])
+        .pick_file()
+}
+
+#[cfg(not(windows))]
+fn pick_plugin_manifest(_title: &str) -> Option<PathBuf> {
     None
 }
 

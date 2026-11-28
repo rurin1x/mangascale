@@ -1,0 +1,9 @@
+The plugin manifests in this folder are unmodified copies from the reference
+editor checkout (.omp/references/reline-web-v2/public/plugins/):
+
+  writer-suffix.json  <- examples/writer-suffix/plugin.json
+  sequence.json       <- sequence/plugin.json
+
+reline-web-v2 is MIT licensed. They are used as fixtures to check that the
+manifest reader accepts and classifies the real example plugins; the plugin
+code itself is not vendored here.

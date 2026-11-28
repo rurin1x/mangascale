@@ -3,6 +3,7 @@
 //! field so a switch repaints every surface from one source.
 
 use crate::app::settings::LanguageChoice;
+use crate::compat::{HostRequirement, ManifestError};
 use crate::inference::{OpenError, RuntimeError};
 use crate::pipeline::preset::PresetError;
 use crate::pipeline::{Issue, RunError};
@@ -185,6 +186,19 @@ pub struct Strings {
     pub preset_invalid_field: &'static str,
     pub preset_unknown_type: &'static str,
     pub preset_unsupported: &'static str,
+    pub check_plugin: &'static str,
+    pub plugin_manifest_ok: &'static str,
+    pub plugin_requires: &'static str,
+    pub plugin_not_running: &'static str,
+    pub plugin_manifest_error: &'static str,
+    pub host_page: &'static str,
+    pub host_worker: &'static str,
+    pub manifest_json: &'static str,
+    pub manifest_missing: &'static str,
+    pub manifest_invalid: &'static str,
+    pub manifest_api: &'static str,
+    pub manifest_sandbox: &'static str,
+    pub manifest_too_large: &'static str,
     pub language: &'static str,
     pub language_system: &'static str,
     pub language_english: &'static str,
@@ -316,6 +330,19 @@ pub const EN: Strings = Strings {
     preset_invalid_field: "Invalid field:",
     preset_unknown_type: "Node type is not supported:",
     preset_unsupported: "Not supported by this build:",
+    check_plugin: "Check plugin…",
+    plugin_manifest_ok: "Plugin manifest accepted:",
+    plugin_requires: "Requires:",
+    plugin_not_running: "Plugins do not run in this build.",
+    plugin_manifest_error: "Plugin manifest error:",
+    host_page: "browser page with the editor runtime",
+    host_worker: "isolated JavaScript runtime",
+    manifest_json: "not valid JSON:",
+    manifest_missing: "missing field:",
+    manifest_invalid: "invalid field:",
+    manifest_api: "unsupported plugin API generation:",
+    manifest_sandbox: "unknown sandbox:",
+    manifest_too_large: "manifest is too large, bytes:",
     language: "Language",
     language_system: "System",
     language_english: "English",
@@ -447,6 +474,19 @@ pub const RU: Strings = Strings {
     preset_invalid_field: "Некорректное поле:",
     preset_unknown_type: "Тип ноды не поддерживается:",
     preset_unsupported: "Эта сборка не поддерживает:",
+    check_plugin: "Проверить плагин…",
+    plugin_manifest_ok: "Манифест плагина принят:",
+    plugin_requires: "Требуется:",
+    plugin_not_running: "В этой сборке плагины не выполняются.",
+    plugin_manifest_error: "Ошибка манифеста плагина:",
+    host_page: "браузерная страница со средой редактора",
+    host_worker: "изолированная среда JavaScript",
+    manifest_json: "некорректный JSON:",
+    manifest_missing: "нет поля:",
+    manifest_invalid: "некорректное поле:",
+    manifest_api: "неподдерживаемое поколение API плагинов:",
+    manifest_sandbox: "неизвестная песочница:",
+    manifest_too_large: "манифест слишком велик, байт:",
     language: "Язык",
     language_system: "Система",
     language_english: "English",
@@ -617,6 +657,30 @@ pub fn preset_error_text(locale: Locale, error: &PresetError) -> String {
             "{} {index} ({node_type}): {} {detail}",
             text.preset_error, text.preset_unsupported
         ),
+    }
+}
+
+pub fn host_text(locale: Locale, host: HostRequirement) -> &'static str {
+    let text = strings(locale);
+    match host {
+        HostRequirement::BrowserPage => text.host_page,
+        HostRequirement::JavaScriptSandbox => text.host_worker,
+    }
+}
+
+pub fn manifest_error_text(locale: Locale, error: &ManifestError) -> String {
+    let text = strings(locale);
+    match error {
+        ManifestError::TooLarge(size) => format!("{} {size}", text.manifest_too_large),
+        ManifestError::Json(detail) => format!("{} {detail}", text.manifest_json),
+        ManifestError::Missing(field) => format!("{} {field}", text.manifest_missing),
+        ManifestError::Invalid { field, detail } => {
+            format!("{} {field} — {detail}", text.manifest_invalid)
+        }
+        ManifestError::UnsupportedApi(api) => format!("{} {api}", text.manifest_api),
+        ManifestError::UnsupportedSandbox(sandbox) => {
+            format!("{} {sandbox}", text.manifest_sandbox)
+        }
     }
 }
 
