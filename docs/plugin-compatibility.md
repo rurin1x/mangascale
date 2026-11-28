@@ -14,32 +14,32 @@ and field.
 
 | Reference node            | Status                                                   |
 | ------------------------- | -------------------------------------------------------- |
-| `file_reader` (`rgb`)     | Supported; the app opens one image                       |
-| `upscale` (`F32`, exact)  | Supported; model name resolves to an installed `.onnx`    |
+| `file_reader`             | Supported; `rgb`/`gray`/`dynamic`, one image              |
+| `folder_reader` (`rgb`)   | Supported; ordered queue with optional recursion         |
+| `upscale` (`F32`, exact/max) | Supported; model name resolves to an installed `.onnx` |
 | `resize` (`percent`)      | Supported                                                |
 | `file_writer`             | Supported; PNG/JPEG, written via a temp file             |
-| `folder_reader` / `folder_writer` | Not supported: the prototype opens one image     |
-| `level`, `cvt_color`, `sharp`, `halftone`, `noise`, `hyst_norm` | Not supported |
+| `folder_writer`           | Supported; collision-safe names, PNG/JPEG                |
+| `level`, `cvt_color`, `sharp`, `halftone`, `noise`, `hyst_norm` | Not supported; reported per node |
 | `download` / `unarchive` preprocess | Counted and reported, not executed            |
 | `dtype` other than `F32`, `target_scale` | Rejected with an actionable error   |
 
 Two fixtures drive the tests: `tests/fixtures/preset-file-pipeline.json` (the
 runner's own node shape) and `tests/fixtures/preset-malformed.json` (a missing
-`upscale.model`). A stock editor preset with `folder_reader` is rejected on
-purpose and the error says why.
+`upscale.model`). Stock reader/writer presets round-trip through the same
+parser; tests also cover folder presets, unavailable fields and unsupported
+nodes with their node index in the error.
 
-The end-to-end check used the same 4x FP32 checkpoint, input image and 256 px
-exact tiling in the reference runner and in MangaScale. On 320x224 and
-1600x1200 inputs the 4x outputs differ by at most 2/255 per channel (PSNR 51.1
-to 51.6 dB); sampled tile seams differ by at most 1-2/255, i.e. rounding level.
+An end-to-end check used the same FP32 checkpoint, input image and 256 px
+exact tiling in the reference runner and in MangaScale. Outputs matched within
+rounding error, including sampled tile boundaries. The record and exact numbers
+stay in the untracked benchmark log; they are not part of the public tree.
+Verified scale factors and architectures are listed in the honest-limits
+section below.
 
-A second check used the official Real-ESRGAN x4plus checkpoint (RRDBNet, 23
-blocks, FP32; the Real-ESRGAN project is BSD-3-Clause, Copyright (c) 2021
-Xintao Wang), exported to ONNX with opset 17 and dynamic height/width. On the
-320x224 fixture with one 512 px exact tile, the FP32 CUDA output differs from
-the official PyTorch implementation by at most 3/255 per channel (mean 0.017,
-PSNR 65.6 dB). Weights are not bundled in the repository or release; the user
-supplies a licensed `.onnx` model.
+No model weights are bundled in this repository or in a release. The user
+supplies a licensed `.onnx` model; third-party notices for the inference
+runtime and the native dependencies are shipped next to the executable.
 
 ## Plugin manifests
 
@@ -55,14 +55,14 @@ example manifests in `tests/fixtures/plugins/` pass the reader:
 
 | Example                   | Sandbox | Capabilities                     | Execution requirement |
 | ------------------------- | ------- | -------------------------------- | --------------------- |
-| `reline.writer-suffix`    | worker  | `pipeline`                       | isolated JavaScript runtime, no DOM |
+| `reline.writer-suffix`    | worker  | `pipeline`                       | optional Node host, executed |
 | `reline.sequence`         | page    | `ui`, `storage`, `run`, `config`, `store`, `i18n` | browser page with the Reze editor runtime (DOM) |
 
-`compat::executed_plugins()` returns `0`: this build has no JavaScript engine or
-browser host, so neither plugin runs. Opening a native screen that cannot
-execute the plugin is not evidence of compatibility.
+`compat::executed_plugins()` counts plugins bundled into the base executable and
+remains `0`. Worker plugins run through the optional external host described
+below; page plugins still need a browser host.
 
-### Hooks a future host must provide
+### Hooks a full plugin host must provide
 
 From `docs/PLUGINS.en.md` and `src/lib/plugins/runtime.ts`:
 
@@ -79,18 +79,57 @@ From `docs/PLUGINS.en.md` and `src/lib/plugins/runtime.ts`:
 - Worker tier: `api.id`, `api.version`, `api.log`, `api.onDispose` and
   `pipeline.beforeRun(config) -> config`; no DOM, no storage, no editor objects.
 
-### Optional host design
+### Worker plugin host (implemented, optional)
 
-- **Worker plugins** are plain ES modules with no imports. A small JavaScript
-  runtime (for example QuickJS through Rust bindings) could run `beforeRun`
-  with the typed preset JSON as the only input, a wall-clock limit and a size
-  limit on the returned config. That host is not part of the default release and
-  is not implemented yet.
+`compat-host/run.mjs` is a dependency-free Node 22+ host. The base GPUI package
+does not include Node or this file; Settings → “Apply plugin…” finds it through
+`MANGASCALE_PLUGIN_HOST`, `plugin-host/run.mjs`, or `compat-host/run.mjs` next to
+the working directory. The app spawns it as a separate process with Node's
+permission model (`--experimental-permission --allow-worker`, read access only
+to the plugin directory, host directory and a private temp directory).
+
+The host checks the 64 KiB manifest, API 2, `sandbox: worker`, the `pipeline`
+capability, entry containment and the 1 MiB entry limit, and verifies
+`sha384-<base64>` when present. It evaluates the entry in a resource-limited
+worker with only:
+
+```js
+{ id, version, log(...), pipeline: { beforeRun(fn) } }
+```
+
+Activation has a 5 s limit and `beforeRun` 10 s. The only data crossing the
+boundary is the run config; the returned config is written back and imported by
+the editor. “Apply plugin…” runs the hook on the current preset immediately; the
+reference editor invokes it automatically just before a run. The native editor
+therefore applies the same transformation explicitly before the next run.
+
+Live check: the unmodified `writer-suffix.js` example logs `ready (v1.0.0)` and
+rewrites a `folder_writer` output path by appending `-sandboxed`. Running the
+batch wrote its images into the sandboxed folder and left the plain folder
+absent. This exercises `api.log`, `api.version` and `pipeline.beforeRun`; no DOM,
+Worker Web API, storage, network or node registration was used.
+
+The host is a compatibility boundary, not a hard security sandbox. Node's
+permission model limits the filesystem paths the child process may read or
+write, but Node does not restrict network access or the globals available to
+worker code. Run only trusted plugin code; page plugins remain limited to the
+optional browser host.
+
+The upstream example manifest ships a stale pin: it declares
+`sha384-KUpShL2J…`, while the kept entry hashes to `sha384-SiCVbZBr…`. The host
+rejects it, as the reference loader does. The live test used a copy of the same
+unchanged `.js` with the manifest's integrity corrected (the original manifest
+is kept as the fail-closed fixture). Reproduce the host alone with:
+
+```
+node compat-host/run.mjs <plugin.json> <config-in.json> <config-out.json>
+```
+
 - **Page plugins** load the editor's own `reze-js` runtime from
   `globalThis.__RELINE__`, render components and touch the page. They need an
   embedded browser (WebView2 on Windows) served by an optional compatibility
-  host; a native GPUI renderer cannot substitute for it. Keep that host outside
-  the base executable and do not treat it as a renderer for GPUI.
+  host; a native GPUI renderer cannot substitute for it. The `sequence` plugin
+  remains blocked on that browser host and is not claimed as executed.
 
 ## Wire protocol
 
@@ -98,24 +137,33 @@ The reference runner protocol is one MessagePack map per frame:
 `{ "m": method, "id": request_id, "d": payload }`. Client methods include
 `start`, `stop`, `status`, `attach`, `echo`, `ls`, and the config/model calls;
 server events include `accepted`, `progress`, `done`, `error` and the matching
-replies. MangaScale preserves the preset/config keys exactly (verified by
-running the same config through the reference runner) but does not implement a
-WebSocket server or client yet. A typed codec and transport belong in
-`src/compat/` if a runner bridge is added; nothing in the editor depends on the
-protocol today.
+replies. MangaScale preserves the preset/config keys exactly (verified by running the
+same config through the reference runner) but does not implement a WebSocket
+server or client yet. `compat::protocol` pins the envelope and the
+start/progress/done/error/stop payloads against recorded MessagePack fixtures in
+`tests/fixtures/protocol/`; four tests decode them. A transport belongs in
+`src/compat/` if a runner bridge is added; nothing in the editor depends on it
+today.
 
 ## Honest limits
 
-- One image at a time; PNG and JPEG only.
-- Three-channel models only; FP32 only; the model defines the scale. Only the
-  two architectures above were verified end to end; other graphs need their own
-  operator-export and output check.
+- Folder batches are sequential; one image is decoded at a time and queue
+  entries are processed in sorted path order. PNG and JPEG only.
+- Three-channel models only; FP32 only; the model defines the scale. Reader
+  modes `rgb`, `gray` and `dynamic` are preserved. `gray` converts with BT.709
+  luma to neutral RGB before a three-channel model; a one-channel checkpoint is
+  not supported. Two architectures and both 2x and 4x scales were verified end
+  to end; other graphs need their own operator-export and output check.
 - Exact and whole-image tiling; fixed 32 px overlap. Source images are checked
   from their header and both sources and results larger than 40 MP are refused
   before an image buffer is allocated.
-- Manifest files are read up to 64 KiB and presets up to 4 MiB; larger files are
-  refused instead of parsed.
-- The runtime folder is looked up again on each run start, so a runtime installed
-  after launch is used without restarting the application.
+- Manifest files are read up to 64 KiB, plugin entries up to 1 MiB and presets up
+  to 4 MiB; larger files are refused instead of parsed.
+- The runtime folder, Node plugin host and GPU libraries are looked up on each
+  run/apply, so an installation after launch is used without restarting.
 - Windows is the only measured platform. The runtime folder is portable in
-  layout, but macOS/Linux builds have no file dialogs and are untested.
+  layout. A Linux build in WSL failed in the upstream GPUI dependency chain:
+  `xattr 0.2.3` does not compile with the locked `libc` because `ENOATTR` is
+  absent; macOS was not attempted. UI file dialogs are Windows-only.
+- The optional Node host is not bundled in the application archive. Node 22.17
+  was used for the live plugin check; other Node versions were not measured.
