@@ -3197,9 +3197,9 @@ impl Workspace {
                     .items_center()
                     .gap(px(8.))
                     .child(div().text_xs().text_color(rgb(theme::MUTED)).child(format!(
-                        "{} {}",
-                        self.state.models.len(),
-                        t.models_found
+                        "{}: {}",
+                        t.models_found,
+                        self.state.models.len()
                     )))
                     .child(div().flex_1())
                     .child(
