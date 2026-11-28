@@ -229,7 +229,6 @@ pub struct AppState {
     pub result: Option<ResultView>,
     pub failure: Option<Failure>,
     pub cancelled: bool,
-    pub status: String,
     auto_output: Option<PathBuf>,
     pub job: Option<Job>,
 }
@@ -270,7 +269,6 @@ impl AppState {
             result: None,
             failure: None,
             cancelled: false,
-            status: String::new(),
             auto_output: None,
             job: None,
         }
@@ -592,11 +590,6 @@ impl AppState {
         self.refresh_issues();
     }
 
-    pub fn set_failure(&mut self, failure: Failure) {
-        // Preserve the order of failures: a new run clears the previous one.
-        self.failure = Some(failure);
-    }
-
     pub fn clear_result(&mut self) {
         self.result = None;
         self.failure = None;
@@ -662,7 +655,6 @@ impl AppState {
                 self.running = None;
                 self.failure = None;
                 self.cancelled = false;
-                self.status = outcome.output.to_string_lossy().into_owned();
                 self.result = Some(ResultView {
                     summary: RunSummary {
                         output: outcome.output,

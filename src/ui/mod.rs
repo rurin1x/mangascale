@@ -11,9 +11,9 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Application, Bounds, ClickEvent, Context, FocusHandle, FontWeight, KeyBinding,
-    Render, SharedString, Task, Window, WindowBounds, WindowOptions, actions, div, img, px, rgb,
-    size,
+    AnyElement, App, Application, Bounds, ClickEvent, Context, CursorStyle, FocusHandle,
+    FontWeight, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render,
+    SharedString, Task, Window, WindowBounds, WindowOptions, actions, div, img, px, rgb, size,
 };
 use image::{Frame, RgbImage, RgbaImage};
 
@@ -138,9 +138,25 @@ struct Workspace {
     add_menu_open: bool,
     model_menu_open: bool,
     loading_image: bool,
+    load_generation: u64,
     notice: Option<Notice>,
     runtime: RuntimeStatus,
     poll_task: Option<Task<()>>,
+    left_width: f32,
+    right_width: f32,
+    resizing: Option<Resize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResizePane {
+    Left,
+    Right,
+}
+
+struct Resize {
+    pane: ResizePane,
+    start_x: f32,
+    start_width: f32,
 }
 
 impl Workspace {
@@ -166,9 +182,13 @@ impl Workspace {
             add_menu_open: false,
             model_menu_open: false,
             loading_image: false,
+            load_generation: 0,
             notice: settings_error.map(Notice::Settings),
             runtime,
             poll_task: None,
+            left_width: 252.0,
+            right_width: 330.0,
+            resizing: None,
         };
         if let Some(path) = initial_image {
             workspace.load_source(path, cx);
@@ -184,6 +204,8 @@ impl Workspace {
 
     fn load_source(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.loading_image = true;
+        self.load_generation += 1;
+        let generation = self.load_generation;
         self.state.source_error = None;
         cx.notify();
         let decode_path = path.clone();
@@ -191,6 +213,11 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |workspace, cx| {
+                // A later pick supersedes this decode; dropping the stale
+                // result keeps the visible image and the run source in sync.
+                if workspace.load_generation != generation {
+                    return;
+                }
                 workspace.loading_image = false;
                 match result {
                     Ok(image) => {
@@ -504,6 +531,64 @@ impl Workspace {
         cx.notify();
     }
 
+    // --- pane resizing -------------------------------------------------
+
+    fn begin_resize(&mut self, pane: ResizePane, x: f32) {
+        let start_width = match pane {
+            ResizePane::Left => self.left_width,
+            ResizePane::Right => self.right_width,
+        };
+        self.resizing = Some(Resize {
+            pane,
+            start_x: x,
+            start_width,
+        });
+    }
+
+    fn resize_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(resize) = self.resizing.as_ref() else {
+            return;
+        };
+        if !event.dragging() {
+            return;
+        }
+        let delta = f32::from(event.position.x) - resize.start_x;
+        let window_width = f32::from(window.bounds().size.width);
+        match resize.pane {
+            ResizePane::Left => {
+                let max = (window_width - self.right_width - 320.0).max(190.0);
+                self.left_width = (resize.start_width + delta).clamp(190.0, max);
+            }
+            ResizePane::Right => {
+                let max = (window_width - self.left_width - 320.0).max(260.0);
+                self.right_width = (resize.start_width - delta).clamp(260.0, max);
+            }
+        }
+        cx.notify();
+    }
+
+    fn end_resize(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.resizing.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn splitter(&mut self, pane: ResizePane, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .w(px(5.))
+            .h_full()
+            .flex_shrink_0()
+            .cursor(CursorStyle::ResizeLeftRight)
+            .hover(|style| style.bg(rgb(theme::BORDER_STRONG)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    this.begin_resize(pane, f32::from(event.position.x));
+                    cx.notify();
+                }),
+            )
+    }
+
     // --- rendering -----------------------------------------------------
 
     fn header(&mut self) -> impl IntoElement {
@@ -762,7 +847,7 @@ impl Workspace {
         div()
             .flex()
             .flex_col()
-            .w(px(252.))
+            .w(px(self.left_width))
             .flex_shrink_0()
             .bg(rgb(theme::SURFACE))
             .border_1()
@@ -851,7 +936,7 @@ impl Workspace {
                     .border_color(rgb(theme::BORDER))
                     .text_xs()
                     .text_color(rgb(theme::MUTED))
-                    .child("↑ ↓ · Ctrl+O · Ctrl+R · F5"),
+                    .child("F5 · Ctrl+O · ↑↓"),
             )
     }
 
@@ -1097,7 +1182,7 @@ impl Workspace {
                         .child(result.summary.output.to_string_lossy().into_owned()),
                 )
                 .into_any_element()
-        } else if !issue_lines.is_empty() && has_source {
+        } else if !issue_lines.is_empty() {
             div()
                 .flex()
                 .flex_col()
@@ -1225,7 +1310,7 @@ impl Workspace {
         div()
             .flex()
             .flex_col()
-            .w(px(330.))
+            .w(px(self.right_width))
             .flex_shrink_0()
             .bg(rgb(theme::SURFACE))
             .border_1()
@@ -2053,10 +2138,14 @@ impl Render for Workspace {
                     .gap(px(8.))
                     .p(px(8.))
                     .child(self.left_pane(cx))
+                    .child(self.splitter(ResizePane::Left, cx))
                     .child(self.preview_pane(cx))
+                    .child(self.splitter(ResizePane::Right, cx))
                     .child(self.inspector_pane(cx)),
             )
             .child(self.status_bar(cx))
+            .on_mouse_move(cx.listener(Self::resize_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::end_resize))
     }
 }
 
