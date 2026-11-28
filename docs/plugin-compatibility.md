@@ -16,11 +16,11 @@ and field.
 | ------------------------- | -------------------------------------------------------- |
 | `file_reader`             | Supported; `rgb`/`gray`/`dynamic`, one image              |
 | `folder_reader` (`rgb`)   | Supported; ordered queue with optional recursion         |
-| `upscale` (`F32`, exact/max) | Supported; model name resolves to an installed `.onnx` |
+| `upscale` (`F32`, `exact`/`no_tiling`) | Supported; `max` maps to the same whole-image mode; model names resolve to an installed `.onnx` |
 | `resize` (`percent`)      | Supported                                                |
 | `file_writer`             | Supported; PNG/JPEG, written via a temp file             |
 | `folder_writer`           | Supported; collision-safe names, PNG/JPEG                |
-| `level`, `cvt_color`, `sharp`, `halftone`, `noise`, `hyst_norm` | Not supported; reported per node |
+| `level`, `cvt_color`, `sharp`, `halftone`, `noise`, `hyst_norm` | Not supported; reported per node and kept at their original position |
 | `download` / `unarchive` preprocess | Counted and reported, not executed            |
 | `dtype` other than `F32`, `target_scale` | Rejected with an actionable error   |
 
@@ -90,7 +90,9 @@ to the plugin directory, host directory and a private temp directory).
 
 The host checks the 64 KiB manifest, API 2, `sandbox: worker`, the `pipeline`
 capability, entry containment and the 1 MiB entry limit, and verifies
-`sha384-<base64>` when present. It evaluates the entry in a resource-limited
+`sha384-<base64>` when present. Plugin, host and temporary paths containing
+`,` or `*` are rejected because Node encodes a permission list as one
+comma-separated string; plugin logs and returned configs are bounded. It evaluates the entry in a resource-limited
 worker with only:
 
 ```js
@@ -148,7 +150,11 @@ today.
 ## Honest limits
 
 - Folder batches are sequential; one image is decoded at a time and queue
-  entries are processed in sorted path order. PNG and JPEG only.
+  entries are processed in sorted path order. PNG and JPEG only. Output names
+  are reserved at scan time; a batch item fails rather than replacing a file
+  that appears after planning.
+- `enabled` flags survive preset import and export; disabled nodes are saved
+  with their options. Unknown nodes are re-inserted at their original index.
 - Three-channel models only; FP32 only; the model defines the scale. Reader
   modes `rgb`, `gray` and `dynamic` are preserved. `gray` converts with BT.709
   luma to neutral RGB before a three-channel model; a one-channel checkpoint is
