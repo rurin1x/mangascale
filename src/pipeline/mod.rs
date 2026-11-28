@@ -5,6 +5,7 @@
 
 pub mod preset;
 
+use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -479,23 +480,57 @@ fn save_image_with_policy(
                 detail: error.to_string(),
             }
         })?;
+    } else if let Err(error) = publish_without_replace(&temp, path) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error);
     } else {
-        // A hard link publishes only if the name is still free. Unlike a
-        // rename, it cannot replace a file that appeared after planning.
-        if let Err(error) = std::fs::hard_link(&temp, path) {
-            let _ = std::fs::remove_file(&temp);
-            return if error.kind() == std::io::ErrorKind::AlreadyExists || path.exists() {
-                Err(RunError::OutputExists(path.to_path_buf()))
-            } else {
-                Err(RunError::Io {
-                    path: path.to_path_buf(),
-                    detail: error.to_string(),
-                })
-            };
-        }
         let _ = std::fs::remove_file(&temp);
     }
     Ok(())
+}
+
+/// Publishes `temp` under a name that must still be free.
+///
+/// A hard link is atomic and cannot replace a name that appeared after
+/// planning. Filesystems without hard links (exFAT, FAT32, some network
+/// shares) cannot publish that way; fall back to an atomic `create_new` name
+/// reservation followed by a copy, which also cannot replace an existing file.
+fn publish_without_replace(temp: &Path, path: &Path) -> Result<(), RunError> {
+    match std::fs::hard_link(temp, path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists || path.exists() => {
+            Err(RunError::OutputExists(path.to_path_buf()))
+        }
+        Err(link_error) => copy_new_file(temp, path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists || path.exists() {
+                RunError::OutputExists(path.to_path_buf())
+            } else {
+                RunError::Io {
+                    path: path.to_path_buf(),
+                    detail: format!("hard link failed ({link_error}); copy failed ({error})"),
+                }
+            }
+        }),
+    }
+}
+
+/// Copies `temp` into a newly created, non-replaceable target file.
+///
+/// Shortcut: the copy is not atomic, so a process crash can leave a partial
+/// target; normal copy errors remove it. The target name is never replaced and
+/// the next run will report it instead of overwriting it.
+fn copy_new_file(temp: &Path, path: &Path) -> std::io::Result<()> {
+    let mut target = OpenOptions::new().write(true).create_new(true).open(path)?;
+    let result = (|| {
+        let mut source = File::open(temp)?;
+        std::io::copy(&mut source, &mut target)?;
+        target.sync_all()
+    })();
+    if result.is_err() {
+        drop(target);
+        let _ = std::fs::remove_file(path);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -688,6 +723,31 @@ mod tests {
         let error = save_image_with_policy(&image, &output, OutputFormat::Png, false).unwrap_err();
         assert_eq!(error, RunError::OutputExists(output.clone()));
         assert_eq!(std::fs::read(&output).unwrap(), b"old");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn copy_fallback_reserves_a_new_name_without_replacing() {
+        let dir = temp_dir();
+        let temp = dir.join("temp.png");
+        let target = dir.join("target.png");
+        std::fs::write(&temp, b"new image").unwrap();
+        copy_new_file(&temp, &target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new image");
+        let error = copy_new_file(&temp, &target).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&target).unwrap(), b"new image");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn failed_copy_leaves_no_reserved_target() {
+        let dir = temp_dir();
+        let missing = dir.join("missing.png");
+        let target = dir.join("target.png");
+        let error = copy_new_file(&missing, &target).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(!target.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
