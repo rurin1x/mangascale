@@ -3082,6 +3082,7 @@ dependencies = [
  "gpui",
  "image",
  "ort",
+ "raw-window-handle",
  "rfd",
  "serde",
  "serde_json",

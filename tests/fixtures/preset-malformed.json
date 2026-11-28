@@ -1,0 +1,14 @@
+[
+  {
+    "type": "file_reader",
+    "options": {
+      "path": "tests/fixtures/synthetic-manga.png"
+    }
+  },
+  {
+    "type": "upscale",
+    "options": {
+      "tiler": "exact"
+    }
+  }
+]

@@ -4,6 +4,7 @@
 
 use crate::app::settings::LanguageChoice;
 use crate::inference::{OpenError, RuntimeError};
+use crate::pipeline::preset::PresetError;
 use crate::pipeline::{Issue, RunError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,6 +170,21 @@ pub struct Strings {
     pub settings: &'static str,
     pub refresh: &'static str,
     pub settings_save_failed: &'static str,
+    pub preset: &'static str,
+    pub import_preset: &'static str,
+    pub preset_imported: &'static str,
+    pub preset_error: &'static str,
+    pub preset_skipped_nodes: &'static str,
+    pub preset_skipped_preprocess: &'static str,
+    pub preset_unresolved_model: &'static str,
+    pub preset_json: &'static str,
+    pub preset_not_array: &'static str,
+    pub preset_no_nodes: &'static str,
+    pub preset_node_not_object: &'static str,
+    pub preset_missing_field: &'static str,
+    pub preset_invalid_field: &'static str,
+    pub preset_unknown_type: &'static str,
+    pub preset_unsupported: &'static str,
     pub language: &'static str,
     pub language_system: &'static str,
     pub language_english: &'static str,
@@ -285,6 +301,21 @@ pub const EN: Strings = Strings {
     settings: "Settings",
     refresh: "Refresh",
     settings_save_failed: "Could not save settings:",
+    preset: "Preset",
+    import_preset: "Import preset…",
+    preset_imported: "Preset applied",
+    preset_error: "Preset error",
+    preset_skipped_nodes: "skipped nodes",
+    preset_skipped_preprocess: "skipped preprocess entries",
+    preset_unresolved_model: "model not installed",
+    preset_json: "The preset is not valid JSON:",
+    preset_not_array: "The preset must be a list of nodes.",
+    preset_no_nodes: "The preset has no nodes.",
+    preset_node_not_object: "This node is not an object.",
+    preset_missing_field: "Required field is missing:",
+    preset_invalid_field: "Invalid field:",
+    preset_unknown_type: "Node type is not supported:",
+    preset_unsupported: "Not supported by this build:",
     language: "Language",
     language_system: "System",
     language_english: "English",
@@ -401,6 +432,21 @@ pub const RU: Strings = Strings {
     settings: "Настройки",
     refresh: "Обновить",
     settings_save_failed: "Не удалось сохранить настройки:",
+    preset: "Пресет",
+    import_preset: "Импортировать пресет…",
+    preset_imported: "Пресет применён",
+    preset_error: "Ошибка пресета",
+    preset_skipped_nodes: "пропущено нод",
+    preset_skipped_preprocess: "пропущено шагов предобработки",
+    preset_unresolved_model: "модель не установлена",
+    preset_json: "Пресет — некорректный JSON:",
+    preset_not_array: "Пресет должен быть списком нод.",
+    preset_no_nodes: "В пресете нет нод.",
+    preset_node_not_object: "Эта нода — не объект.",
+    preset_missing_field: "Не хватает обязательного поля:",
+    preset_invalid_field: "Некорректное поле:",
+    preset_unknown_type: "Тип ноды не поддерживается:",
+    preset_unsupported: "Эта сборка не поддерживает:",
     language: "Язык",
     language_system: "Система",
     language_english: "English",
@@ -527,6 +573,50 @@ pub fn open_error_text(locale: Locale, error: &OpenError) -> String {
             format!("{lead} {detail}")
         }
         OpenError::Metadata(detail) => format!("{} {detail}", text.error_metadata),
+    }
+}
+
+pub fn preset_error_text(locale: Locale, error: &PresetError) -> String {
+    let text = strings(locale);
+    match error {
+        PresetError::Json(detail) => format!("{} {detail}", text.preset_json),
+        PresetError::NotAnArray => text.preset_not_array.to_string(),
+        PresetError::NoNodes => text.preset_no_nodes.to_string(),
+        PresetError::NodeNotObject(index) => {
+            format!(
+                "{} {} {index}",
+                text.preset_error, text.preset_node_not_object
+            )
+        }
+        PresetError::MissingField {
+            index,
+            node_type,
+            field,
+        } => format!(
+            "{} {index} ({node_type}): {} {field}",
+            text.preset_error, text.preset_missing_field
+        ),
+        PresetError::InvalidField {
+            index,
+            node_type,
+            field,
+            detail,
+        } => format!(
+            "{} {index} ({node_type}): {} {field} — {detail}",
+            text.preset_error, text.preset_invalid_field
+        ),
+        PresetError::UnknownType { index, node_type } => format!(
+            "{} {index}: {} {node_type}",
+            text.preset_error, text.preset_unknown_type
+        ),
+        PresetError::UnsupportedNode {
+            index,
+            node_type,
+            detail,
+        } => format!(
+            "{} {index} ({node_type}): {} {detail}",
+            text.preset_error, text.preset_unsupported
+        ),
     }
 }
 

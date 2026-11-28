@@ -64,6 +64,7 @@ pub fn run() {
         cx.bind_keys([
             KeyBinding::new("ctrl-o", OpenImage, Some("Workspace")),
             KeyBinding::new("ctrl-r", RunPipeline, Some("Workspace")),
+            KeyBinding::new("f5", RunPipeline, Some("Workspace")),
             KeyBinding::new("escape", CancelRun, Some("Workspace")),
             KeyBinding::new("ctrl-s", SaveResult, Some("Workspace")),
             KeyBinding::new("up", SelectPrevious, Some("Workspace")),
@@ -95,6 +96,7 @@ pub fn run() {
             .update(cx, |_, window, _| {
                 window.set_window_title("MangaScale");
                 window.focus(&focus);
+                apply_dark_titlebar(window);
             })
             .ok();
         cx.activate(true);
@@ -117,6 +119,8 @@ enum Notice {
     Settings(String),
     Saved(PathBuf),
     SaveFailed(pipeline::RunError),
+    Imported(app::ImportReport),
+    PresetFailed(crate::pipeline::preset::PresetError),
 }
 
 struct Workspace {
@@ -260,6 +264,7 @@ impl Workspace {
             Ok(request) => {
                 let job = app::start_job(request);
                 self.state.failure = None;
+                self.state.cancelled = false;
                 self.state.running = Some(app::Running {
                     stage: Stage::Decode,
                     model_loading: true,
@@ -393,6 +398,46 @@ impl Workspace {
         if let Err(error) = settings::save_to(&settings::settings_path(), &self.state.settings) {
             self.notice = Some(Notice::Settings(error));
         }
+    }
+
+    fn import_preset(&mut self, cx: &mut Context<Self>) {
+        let title = self.strings().import_preset;
+        let Some(path) = pick_preset_file(title) else {
+            return;
+        };
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) => {
+                self.notice = Some(Notice::Settings(error.to_string()));
+                cx.notify();
+                return;
+            }
+        };
+        match self.state.import_preset(&text) {
+            Ok(report) => {
+                self.notice = Some(Notice::Imported(report));
+                self.result_preview = None;
+                self.preview_tab = PreviewTab::Source;
+                let source = self
+                    .state
+                    .nodes
+                    .iter()
+                    .find_map(|node| match &node.options {
+                        NodeOptions::Source { path } => path.clone(),
+                        _ => None,
+                    });
+                match source {
+                    Some(source)
+                        if self.state.source_path.as_ref() != Some(&source) && source.is_file() =>
+                    {
+                        self.load_source(source, cx);
+                    }
+                    _ => self.refresh_source_preview(),
+                }
+            }
+            Err(error) => self.notice = Some(Notice::PresetFailed(error)),
+        }
+        cx.notify();
     }
 
     fn set_device(&mut self, device: DeviceChoice) {
@@ -777,7 +822,7 @@ impl Workspace {
                     .border_color(rgb(theme::BORDER))
                     .text_xs()
                     .text_color(rgb(theme::MUTED))
-                    .child("↑ ↓ · Ctrl+O · Ctrl+R"),
+                    .child("↑ ↓ · Ctrl+O · Ctrl+R · F5"),
             )
     }
 
@@ -988,6 +1033,12 @@ impl Workspace {
                 .text_sm()
                 .text_color(rgb(theme::DANGER))
                 .child(text)
+                .into_any_element()
+        } else if self.state.cancelled {
+            div()
+                .text_sm()
+                .text_color(rgb(theme::WARNING))
+                .child(t.cancelled)
                 .into_any_element()
         } else if let Some(result) = &result {
             div()
@@ -1805,6 +1856,15 @@ impl Workspace {
                         this.child(div().text_xs().text_color(rgb(theme::WARNING)).child(error))
                     }),
             )
+            .child(self.field(t.preset))
+            .child(
+                button(t.import_preset, false, true)
+                    .id("import-preset")
+                    .hover(|style| style.border_color(rgb(theme::PRIMARY)))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.import_preset(cx);
+                    })),
+            )
             .child(self.field(t.model))
             .child(
                 div()
@@ -1849,6 +1909,26 @@ impl Workspace {
                 t.save_failed,
                 i18n::run_error_text(self.locale, error)
             )),
+            Some(Notice::Imported(report)) => {
+                let mut text = t.preset_imported.to_string();
+                if report.skipped_preprocess > 0 {
+                    text.push_str(&format!(
+                        " · {}: {}",
+                        t.preset_skipped_preprocess, report.skipped_preprocess
+                    ));
+                }
+                if report.skipped_nodes > 0 {
+                    text.push_str(&format!(
+                        " · {}: {}",
+                        t.preset_skipped_nodes, report.skipped_nodes
+                    ));
+                }
+                if let Some(model) = &report.unresolved_model {
+                    text.push_str(&format!(" · {}: {model}", t.preset_unresolved_model));
+                }
+                Some(text)
+            }
+            Some(Notice::PresetFailed(error)) => Some(i18n::preset_error_text(self.locale, error)),
             None => None,
         };
         let left = failure
@@ -1924,6 +2004,32 @@ impl Render for Workspace {
     }
 }
 
+/// Keep the system titlebar dark like the rest of the editor, independent of
+/// the Windows app theme.
+#[cfg(windows)]
+fn apply_dark_titlebar(window: &Window) {
+    use raw_window_handle::RawWindowHandle;
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+
+    let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+        let enabled: i32 = 1;
+        unsafe {
+            DwmSetWindowAttribute(
+                win32.hwnd.get() as *mut core::ffi::c_void,
+                DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+                &enabled as *const i32 as *const core::ffi::c_void,
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_dark_titlebar(_window: &Window) {}
+
 fn button(label: &'static str, primary: bool, enabled: bool) -> gpui::Div {
     div()
         .px(px(12.))
@@ -1971,6 +2077,19 @@ fn pick_image_file(title: &str) -> Option<PathBuf> {
 
 #[cfg(not(windows))]
 fn pick_image_file(_title: &str) -> Option<PathBuf> {
+    None
+}
+
+#[cfg(windows)]
+fn pick_preset_file(title: &str) -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title(title)
+        .add_filter("JSON presets", &["json"])
+        .pick_file()
+}
+
+#[cfg(not(windows))]
+fn pick_preset_file(_title: &str) -> Option<PathBuf> {
     None
 }
 

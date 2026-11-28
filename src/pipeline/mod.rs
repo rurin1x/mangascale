@@ -3,6 +3,8 @@
 //! This module must stay usable without a window: the app and the tests drive
 //! it through plain values. Neural upscaling lives behind [`UpscaleBackend`].
 
+pub mod preset;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};

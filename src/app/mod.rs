@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use image::RgbImage;
 
 use crate::inference::{self, DeviceChoice, OpenError, Upscaler};
+use crate::pipeline::preset::{PresetError, PresetNode, PresetTiler};
 use crate::pipeline::{
     self, Issue, Node, NodeKind, NodeOptions, Progress, RunError, RunOutcome, Stage, Tiler,
     UpscaleBackend,
@@ -162,6 +163,13 @@ pub fn start_job(request: JobRequest) -> Job {
     Job { events, cancel }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImportReport {
+    pub skipped_preprocess: usize,
+    pub skipped_nodes: usize,
+    pub unresolved_model: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct RunSummary {
     pub output: PathBuf,
@@ -220,6 +228,7 @@ pub struct AppState {
     pub running: Option<Running>,
     pub result: Option<ResultView>,
     pub failure: Option<Failure>,
+    pub cancelled: bool,
     pub status: String,
     auto_output: Option<PathBuf>,
     pub job: Option<Job>,
@@ -260,10 +269,110 @@ impl AppState {
             running: None,
             result: None,
             failure: None,
+            cancelled: false,
             status: String::new(),
             auto_output: None,
             job: None,
         }
+    }
+
+    /// Replace the stack with a reference-format preset. Paths are kept as
+    /// written; model names resolve against the installed `.onnx` files.
+    pub fn import_preset(&mut self, text: &str) -> Result<ImportReport, PresetError> {
+        let preset = pipeline::preset::parse_preset(text)?;
+        let mut report = ImportReport {
+            skipped_preprocess: preset.skipped_preprocess,
+            ..ImportReport::default()
+        };
+        let mut nodes = Vec::new();
+        let mut next_id = 1u64;
+        let mut has_reader = false;
+        let mut has_writer = false;
+        for node in preset.nodes {
+            match node {
+                PresetNode::FileReader { path, .. } => {
+                    if has_reader {
+                        report.skipped_nodes += 1;
+                        continue;
+                    }
+                    has_reader = true;
+                    nodes.push(Node::new(next_id, NodeOptions::Source { path: Some(path) }));
+                    next_id += 1;
+                }
+                PresetNode::ResizePercent { percent } => {
+                    nodes.push(Node::new(next_id, NodeOptions::Resize { percent }));
+                    next_id += 1;
+                }
+                PresetNode::Upscale { model, tiler, tile } => {
+                    let (resolved, found) = self.resolve_preset_model(&model);
+                    if !found {
+                        report.unresolved_model = Some(model);
+                    }
+                    nodes.push(Node::new(
+                        next_id,
+                        NodeOptions::Upscale {
+                            model: Some(resolved),
+                            tiler: match tiler {
+                                PresetTiler::Exact => Tiler::Exact,
+                                PresetTiler::Max | PresetTiler::None => Tiler::Max,
+                            },
+                            tile: tile.unwrap_or(pipeline::DEFAULT_TILE_SIZE),
+                        },
+                    ));
+                    next_id += 1;
+                }
+                PresetNode::FileWriter { path } => {
+                    if has_writer {
+                        report.skipped_nodes += 1;
+                        continue;
+                    }
+                    has_writer = true;
+                    let format = pipeline::OutputFormat::from_path(&path);
+                    nodes.push(Node::new(
+                        next_id,
+                        NodeOptions::Output {
+                            path: Some(path),
+                            format,
+                        },
+                    ));
+                    next_id += 1;
+                }
+            }
+        }
+        if nodes.is_empty() {
+            return Err(PresetError::NoNodes);
+        }
+        self.nodes = nodes;
+        self.next_id = next_id;
+        self.selected = self
+            .nodes
+            .iter()
+            .find(|node| node.kind() == NodeKind::Upscale)
+            .or_else(|| self.nodes.first())
+            .map(|node| node.id);
+        self.result = None;
+        self.failure = None;
+        self.cancelled = false;
+        self.auto_output = None;
+        self.refresh_issues();
+        Ok(report)
+    }
+
+    fn resolve_preset_model(&self, model: &str) -> (PathBuf, bool) {
+        let direct = PathBuf::from(model);
+        if direct.is_file() {
+            return (direct, true);
+        }
+        let stem = direct
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or(model);
+        for candidate in &self.models {
+            if candidate.file_stem().and_then(|stem| stem.to_str()) == Some(stem) {
+                return (candidate.clone(), true);
+            }
+        }
+        (self.models_dir.join(format!("{stem}.onnx")), false)
     }
 
     pub fn refresh_issues(&mut self) {
@@ -552,6 +661,7 @@ impl AppState {
             JobEvent::Finished { outcome, preview } => {
                 self.running = None;
                 self.failure = None;
+                self.cancelled = false;
                 self.status = outcome.output.to_string_lossy().into_owned();
                 self.result = Some(ResultView {
                     summary: RunSummary {
@@ -568,10 +678,12 @@ impl AppState {
             }
             JobEvent::Cancelled => {
                 self.running = None;
+                self.cancelled = true;
                 true
             }
             JobEvent::Failed { failure, .. } => {
                 self.running = None;
+                self.cancelled = false;
                 self.failure = Some(match failure {
                     JobFailure::Open(error) => Failure::Open(error),
                     JobFailure::Run(error) => Failure::Run(error),
