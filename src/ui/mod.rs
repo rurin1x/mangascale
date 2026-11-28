@@ -3435,12 +3435,11 @@ impl Workspace {
             }
             Some(Notice::PresetFailed(error)) => Some(i18n::preset_error_text(self.locale, error)),
             Some(Notice::Plugin { name, host }) => Some(format!(
-                "{} {} · {} {} · {}",
+                "{} {} · {} {}",
                 t.plugin_manifest_ok,
                 name,
                 t.plugin_requires,
-                i18n::host_text(self.locale, *host),
-                t.plugin_not_running
+                i18n::host_text(self.locale, *host)
             )),
             Some(Notice::PluginApplied(name)) => Some(format!("{} {name}", t.plugin_applied)),
             Some(Notice::PluginCannotRun(host)) => Some(format!(
