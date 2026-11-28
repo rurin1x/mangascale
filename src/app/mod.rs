@@ -1,6 +1,7 @@
 //! Application state and job coordination. No GPUI dependency: the UI layer
 //! translates input into these methods and paints the typed state it returns.
 
+pub mod batch;
 pub mod settings;
 
 use std::path::{Path, PathBuf};
@@ -12,11 +13,12 @@ use std::time::{Duration, Instant};
 use image::RgbImage;
 
 use crate::inference::{self, DeviceChoice, OpenError, Upscaler};
-use crate::pipeline::preset::{PresetError, PresetNode, PresetTiler};
+use crate::pipeline::preset::{ExportExtras, PresetError, PresetNode, PresetTiler};
 use crate::pipeline::{
     self, Issue, Node, NodeKind, NodeOptions, Progress, RunError, RunOutcome, Stage, Tiler,
     UpscaleBackend,
 };
+use batch::{BatchEvent, QueueItem, QueueStatus};
 
 pub use settings::{LanguageChoice, Settings};
 
@@ -197,6 +199,10 @@ pub struct ImportReport {
     pub skipped_preprocess: usize,
     pub skipped_nodes: usize,
     pub unresolved_model: Option<String>,
+    /// Node types kept verbatim but not executed.
+    pub unsupported: Vec<String>,
+    pub folder: bool,
+    pub truncated: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -213,6 +219,23 @@ pub struct ResultView {
     pub summary: RunSummary,
     pub image: Arc<RgbImage>,
     pub preview: Arc<RgbImage>,
+}
+
+#[derive(Clone, Debug)]
+pub struct BatchView {
+    pub current: Option<usize>,
+    pub total: usize,
+    pub done: usize,
+    pub failed: usize,
+    pub model_loading: bool,
+    pub device: Option<String>,
+    pub stage: Stage,
+    pub tiles_done: u32,
+    pub tiles_total: u32,
+    pub started: Instant,
+    pub finished: bool,
+    pub cancelled: bool,
+    pub cancel: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Debug)]
@@ -257,6 +280,12 @@ pub struct AppState {
     pub result: Option<ResultView>,
     pub failure: Option<Failure>,
     pub cancelled: bool,
+    pub queue: Vec<QueueItem>,
+    pub batch: Option<BatchView>,
+    pub batch_job: Option<batch::BatchJob>,
+    pub batch_preview: Option<Arc<RgbImage>>,
+    pub preset_extras: ExportExtras,
+    preset_baseline: String,
     auto_output: Option<PathBuf>,
     pub job: Option<Job>,
 }
@@ -282,7 +311,7 @@ impl AppState {
             .find(|node| matches!(node.options, NodeOptions::Upscale { .. }))
             .map(|node| node.id);
         let issues = pipeline::validate(&nodes);
-        Self {
+        let mut state = Self {
             nodes,
             selected,
             next_id: 4,
@@ -297,32 +326,86 @@ impl AppState {
             result: None,
             failure: None,
             cancelled: false,
+            queue: Vec::new(),
+            batch: None,
+            batch_job: None,
+            batch_preview: None,
+            preset_extras: ExportExtras::default(),
+            preset_baseline: String::new(),
             auto_output: None,
             job: None,
-        }
+        };
+        state.preset_baseline = state.export_preset_text();
+        state
     }
 
-    /// Replace the stack with a reference-format preset. Paths are kept as
+    pub fn preset_dirty(&self) -> bool {
+        self.export_preset_text() != self.preset_baseline
+    }
+
+    pub fn mark_preset_saved(&mut self) {
+        self.preset_baseline = self.export_preset_text();
+    }
+
+    /// Replace the stack with a reference-format preset. Unknown nodes are
+    /// preserved for the next save and listed in the report. Paths are kept as
     /// written; model names resolve against the installed `.onnx` files.
     pub fn import_preset(&mut self, text: &str) -> Result<ImportReport, PresetError> {
-        let preset = pipeline::preset::parse_preset(text)?;
+        let preset = pipeline::preset::parse_preset_lenient(text)?;
         let mut report = ImportReport {
-            skipped_preprocess: preset.skipped_preprocess,
+            skipped_preprocess: preset.preprocess.len(),
+            unsupported: preset
+                .unsupported
+                .iter()
+                .map(|node| node.node_type.clone())
+                .collect(),
             ..ImportReport::default()
         };
         let mut nodes = Vec::new();
         let mut next_id = 1u64;
         let mut has_reader = false;
         let mut has_writer = false;
+        let mut folder_source: Option<(PathBuf, bool, String)> = None;
         for node in preset.nodes {
             match node {
-                PresetNode::FileReader { path, .. } => {
+                PresetNode::FileReader { path, mode } => {
                     if has_reader {
                         report.skipped_nodes += 1;
                         continue;
                     }
                     has_reader = true;
-                    nodes.push(Node::new(next_id, NodeOptions::Source { path: Some(path) }));
+                    nodes.push(Node::new(
+                        next_id,
+                        NodeOptions::Source {
+                            path: Some(path),
+                            folder: false,
+                            recursive: false,
+                            mode,
+                        },
+                    ));
+                    next_id += 1;
+                }
+                PresetNode::FolderReader {
+                    path,
+                    recursive,
+                    mode,
+                } => {
+                    if has_reader {
+                        report.skipped_nodes += 1;
+                        continue;
+                    }
+                    has_reader = true;
+                    report.folder = true;
+                    folder_source = Some((path.clone(), recursive, mode.clone()));
+                    nodes.push(Node::new(
+                        next_id,
+                        NodeOptions::Source {
+                            path: Some(path),
+                            folder: true,
+                            recursive,
+                            mode,
+                        },
+                    ));
                     next_id += 1;
                 }
                 PresetNode::ResizePercent { percent } => {
@@ -359,6 +442,23 @@ impl AppState {
                         NodeOptions::Output {
                             path: Some(path),
                             format,
+                            folder: false,
+                        },
+                    ));
+                    next_id += 1;
+                }
+                PresetNode::FolderWriter { path, format } => {
+                    if has_writer {
+                        report.skipped_nodes += 1;
+                        continue;
+                    }
+                    has_writer = true;
+                    nodes.push(Node::new(
+                        next_id,
+                        NodeOptions::Output {
+                            path: Some(path),
+                            format,
+                            folder: true,
                         },
                     ));
                     next_id += 1;
@@ -370,6 +470,10 @@ impl AppState {
         }
         self.nodes = nodes;
         self.next_id = next_id;
+        self.queue.clear();
+        self.batch = None;
+        self.batch_job = None;
+        self.batch_preview = None;
         self.selected = self
             .nodes
             .iter()
@@ -380,7 +484,30 @@ impl AppState {
         self.failure = None;
         self.cancelled = false;
         self.auto_output = None;
+        self.preset_extras = ExportExtras {
+            preprocess: preset.preprocess,
+            unsupported: preset
+                .unsupported
+                .into_iter()
+                .map(|node| node.raw)
+                .collect(),
+        };
+        if let Some((path, _, _)) = folder_source {
+            self.source_path = Some(path);
+            self.source = None;
+            self.source_error = None;
+            match self.rescan_queue() {
+                Ok(scan) => report.truncated = scan.truncated,
+                Err(detail) => {
+                    self.source_error = Some(ImageError {
+                        path: self.source_path.clone().unwrap_or_default(),
+                        detail,
+                    })
+                }
+            }
+        }
         self.refresh_issues();
+        self.mark_preset_saved();
         Ok(report)
     }
 
@@ -401,8 +528,299 @@ impl AppState {
         (self.models_dir.join(format!("{stem}.onnx")), false)
     }
 
+    pub fn is_folder_source(&self) -> bool {
+        self.nodes.iter().any(|node| {
+            node.enabled && matches!(&node.options, NodeOptions::Source { folder: true, .. })
+        })
+    }
+
+    fn source_folder(&self) -> Option<(PathBuf, bool)> {
+        self.nodes.iter().find_map(|node| match &node.options {
+            NodeOptions::Source {
+                path: Some(path),
+                folder: true,
+                recursive,
+                ..
+            } => Some((path.clone(), *recursive)),
+            _ => None,
+        })
+    }
+
+    fn output_folder(&self) -> Option<(PathBuf, pipeline::OutputFormat, bool)> {
+        self.nodes.iter().find_map(|node| match &node.options {
+            NodeOptions::Output {
+                path,
+                format,
+                folder,
+                ..
+            } => Some((path.clone().unwrap_or_default(), *format, *folder)),
+            _ => None,
+        })
+    }
+
+    /// Rebuild the ordered queue from the current folder source and output
+    /// settings. Existing queue statuses are discarded.
+    pub fn rescan_queue(&mut self) -> Result<batch::FolderScan, String> {
+        let Some((source, recursive)) = self.source_folder() else {
+            self.queue.clear();
+            return Ok(batch::FolderScan {
+                files: Vec::new(),
+                truncated: false,
+            });
+        };
+        let scan = batch::scan_folder(&source, recursive)?;
+        let (mut output, format, mut folder) =
+            self.output_folder()
+                .unwrap_or((PathBuf::new(), pipeline::OutputFormat::Png, true));
+        if output.as_os_str().is_empty() {
+            output = batch::default_output_dir(&source);
+        }
+        if !folder {
+            let _ = &mut folder;
+        }
+        let truncated = scan.truncated;
+        let queue = batch::plan_queue(&source, scan.files, &output, recursive, format);
+        self.queue = queue;
+        self.refresh_issues();
+        Ok(batch::FolderScan {
+            files: Vec::new(),
+            truncated,
+        })
+    }
+
+    /// Open a directory as the source; the first supported image is previewed
+    /// by the UI, not decoded here.
+    pub fn set_folder_source(&mut self, path: PathBuf, recursive: bool, mode: String) -> bool {
+        self.source_path = Some(path.clone());
+        self.source = None;
+        self.source_error = None;
+        self.result = None;
+        self.failure = None;
+        self.cancelled = false;
+        self.batch = None;
+        self.batch_job = None;
+        self.preset_extras = ExportExtras::default();
+        for node in &mut self.nodes {
+            match &mut node.options {
+                NodeOptions::Source {
+                    path: node_path,
+                    folder,
+                    recursive: node_recursive,
+                    mode: node_mode,
+                } => {
+                    *node_path = Some(path.clone());
+                    *folder = true;
+                    *node_recursive = recursive;
+                    *node_mode = mode.clone();
+                }
+                NodeOptions::Output {
+                    path: node_path,
+                    folder,
+                    ..
+                } => {
+                    *folder = true;
+                    let auto =
+                        node_path.is_none() || self.auto_output.as_deref() == node_path.as_deref();
+                    if auto {
+                        let output = batch::default_output_dir(&path);
+                        *node_path = Some(output.clone());
+                        self.auto_output = Some(output);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let truncated = match self.rescan_queue() {
+            Ok(scan) => scan.truncated,
+            Err(detail) => {
+                self.source_error = Some(ImageError { path, detail });
+                false
+            }
+        };
+        self.refresh_issues();
+        truncated
+    }
+
+    pub fn export_preset_text(&self) -> String {
+        pipeline::preset::export_preset(&self.nodes, &self.preset_extras)
+    }
+
+    /// Queue entries for a run: all not-yet-done rows, or exactly `indices`
+    /// (used by Retry failed).
+    pub fn batch_request(
+        &mut self,
+        indices: Option<Vec<usize>>,
+    ) -> Result<batch::BatchRequest, Vec<Issue>> {
+        self.refresh_issues_or_return()?;
+        if !self.is_folder_source() {
+            return Err(vec![Issue::NoSourceNode]);
+        }
+        let Some((_, _, folder)) = self.output_folder() else {
+            return Err(vec![Issue::NoOutputNode]);
+        };
+        if !folder {
+            return Err(vec![Issue::OutputNotFolder(PathBuf::new())]);
+        }
+        let model = self
+            .nodes
+            .iter()
+            .find_map(|node| match &node.options {
+                NodeOptions::Upscale {
+                    model: Some(path), ..
+                } => Some(path.clone()),
+                _ => None,
+            })
+            .ok_or_else(|| vec![Issue::MissingModel])?;
+        let selected = indices.unwrap_or_else(|| {
+            self.queue
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| !matches!(item.status, QueueStatus::Done { .. }))
+                .map(|(index, _)| index)
+                .collect()
+        });
+        let items = selected
+            .into_iter()
+            .filter_map(|index| {
+                self.queue
+                    .get(index)
+                    .map(|item| (index, item.input.clone(), item.output.clone()))
+            })
+            .collect();
+        Ok(batch::BatchRequest {
+            items,
+            nodes: self.nodes.clone(),
+            model,
+            device: self.settings.device,
+        })
+    }
+
+    pub fn apply_batch_event(&mut self, event: BatchEvent) -> bool {
+        match event {
+            BatchEvent::LoadingModel => {
+                if let Some(batch) = &mut self.batch {
+                    batch.model_loading = true;
+                }
+                false
+            }
+            BatchEvent::Device(label) => {
+                if let Some(batch) = &mut self.batch {
+                    batch.device = Some(label);
+                }
+                false
+            }
+            BatchEvent::FileStarted { index } => {
+                if let Some(batch) = &mut self.batch {
+                    batch.current = Some(index);
+                    batch.model_loading = false;
+                    batch.stage = Stage::Decode;
+                    batch.tiles_done = 0;
+                    batch.tiles_total = 0;
+                }
+                if let Some(item) = self.queue.get_mut(index) {
+                    item.status = QueueStatus::Running;
+                }
+                false
+            }
+            BatchEvent::Progress { index, progress } => {
+                if let Some(batch) = &mut self.batch {
+                    batch.current = Some(index);
+                    match progress {
+                        Progress::Stage(stage) => {
+                            batch.stage = stage;
+                            batch.model_loading = false;
+                        }
+                        Progress::Tiles { done, total } => {
+                            batch.tiles_done = done;
+                            batch.tiles_total = total;
+                        }
+                    }
+                }
+                false
+            }
+            BatchEvent::FileDone {
+                index,
+                output: _,
+                width,
+                height,
+                elapsed,
+                preview,
+            } => {
+                if let Some(batch) = &mut self.batch {
+                    batch.done += 1;
+                    batch.current = None;
+                }
+                if let Some(item) = self.queue.get_mut(index) {
+                    item.status = QueueStatus::Done {
+                        width,
+                        height,
+                        elapsed_ms: elapsed.as_millis() as u64,
+                    };
+                }
+                self.batch_preview = Some(Arc::new(preview));
+                false
+            }
+            BatchEvent::FileFailed { index, detail } => {
+                if let Some(batch) = &mut self.batch {
+                    batch.failed += 1;
+                    batch.current = None;
+                }
+                if let Some(item) = self.queue.get_mut(index) {
+                    item.status = QueueStatus::Failed(detail);
+                }
+                false
+            }
+            BatchEvent::Finished { .. } => {
+                if let Some(batch) = &mut self.batch {
+                    batch.finished = true;
+                    batch.current = None;
+                }
+                true
+            }
+            BatchEvent::Cancelled => {
+                if let Some(batch) = &mut self.batch {
+                    batch.finished = true;
+                    batch.cancelled = true;
+                    if let Some(index) = batch.current
+                        && let Some(item) = self.queue.get_mut(index)
+                    {
+                        item.status = QueueStatus::Cancelled;
+                    }
+                    batch.current = None;
+                }
+                true
+            }
+            BatchEvent::Fatal { failure, .. } => {
+                if let Some(batch) = &mut self.batch {
+                    batch.finished = true;
+                    batch.current = None;
+                }
+                self.failure = Some(match failure {
+                    JobFailure::Open(error) => Failure::Open(error),
+                    JobFailure::Run(error) => Failure::Run(error),
+                });
+                true
+            }
+        }
+    }
+
+    pub fn fail_batch_thread(&mut self) {
+        if let Some(batch) = &mut self.batch
+            && !batch.finished
+        {
+            batch.finished = true;
+            batch.current = None;
+            self.failure = Some(Failure::Run(RunError::Backend {
+                detail: "the batch thread stopped without a result".to_string(),
+            }));
+        }
+    }
+
     pub fn refresh_issues(&mut self) {
         self.issues = pipeline::validate(&self.nodes);
+        if self.is_folder_source() && self.queue.is_empty() {
+            self.issues.push(Issue::SourceEmpty);
+        }
     }
 
     pub fn refresh_models(&mut self) {
@@ -463,7 +881,12 @@ impl AppState {
             return;
         }
         let options = match kind {
-            NodeKind::Source => NodeOptions::Source { path: None },
+            NodeKind::Source => NodeOptions::Source {
+                path: None,
+                folder: false,
+                recursive: false,
+                mode: "rgb".to_string(),
+            },
             NodeKind::Resize => NodeOptions::Resize { percent: 100 },
             NodeKind::Upscale => NodeOptions::Upscale {
                 model: self.models.first().cloned(),
@@ -478,6 +901,7 @@ impl AppState {
                 NodeOptions::Output {
                     path,
                     format: pipeline::OutputFormat::Png,
+                    folder: false,
                 }
             }
         };
@@ -520,6 +944,19 @@ impl AppState {
         self.source_path = Some(path.clone());
         self.source = Some(Arc::new(image));
         self.source_error = None;
+        self.queue.clear();
+        self.batch = None;
+        self.batch_job = None;
+        self.batch_preview = None;
+        self.preset_extras = ExportExtras::default();
+        let mode = self
+            .nodes
+            .iter()
+            .find_map(|node| match &node.options {
+                NodeOptions::Source { mode, .. } => Some(mode.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| "rgb".to_string());
         if let Some(node) = self
             .nodes
             .iter_mut()
@@ -527,6 +964,9 @@ impl AppState {
         {
             node.options = NodeOptions::Source {
                 path: Some(path.clone()),
+                folder: false,
+                recursive: false,
+                mode,
             };
         }
         let format = self
@@ -542,7 +982,10 @@ impl AppState {
             .nodes
             .iter_mut()
             .find_map(|node| match &mut node.options {
-                NodeOptions::Output { path, .. } => Some(path),
+                NodeOptions::Output { path, folder, .. } => {
+                    *folder = false;
+                    Some(path)
+                }
                 _ => None,
             });
         if let Some(output) = output {
@@ -555,16 +998,41 @@ impl AppState {
         self.refresh_issues();
     }
 
+    pub fn set_recursive(&mut self, recursive: bool) {
+        if self.source_folder().is_some()
+            && let Some(node) = self
+                .nodes
+                .iter_mut()
+                .find(|node| matches!(node.options, NodeOptions::Source { folder: true, .. }))
+            && let NodeOptions::Source {
+                recursive: node_recursive,
+                ..
+            } = &mut node.options
+        {
+            *node_recursive = recursive;
+            if let Err(detail) = self.rescan_queue() {
+                self.source_error = Some(ImageError {
+                    path: self.source_path.clone().unwrap_or_default(),
+                    detail,
+                });
+            }
+        }
+        self.refresh_issues();
+    }
+
     pub fn set_output_format(&mut self, format: pipeline::OutputFormat) {
         let mut previous_auto = self.auto_output.clone();
         for node in &mut self.nodes {
             if let NodeOptions::Output {
                 path,
                 format: node_format,
+                folder,
+                ..
             } = &mut node.options
             {
                 *node_format = format;
-                if path.is_some()
+                if !*folder
+                    && path.is_some()
                     && *path == previous_auto
                     && let Some(current) = path.as_ref()
                 {
@@ -575,6 +1043,9 @@ impl AppState {
             }
         }
         self.auto_output = previous_auto;
+        if self.is_folder_source() {
+            let _ = self.rescan_queue();
+        }
         self.refresh_issues();
     }
 
@@ -628,6 +1099,9 @@ impl AppState {
             *node_path = Some(path);
             // An explicit destination stops following the source file name.
             self.auto_output = None;
+        }
+        if self.is_folder_source() {
+            let _ = self.rescan_queue();
         }
         self.refresh_issues();
     }
@@ -765,6 +1239,21 @@ mod tests {
     }
 
     #[test]
+    fn changing_the_file_keeps_the_reader_mode() {
+        let mut state = state();
+        for node in &mut state.nodes {
+            if let NodeOptions::Source { mode, .. } = &mut node.options {
+                *mode = "gray".to_string();
+            }
+        }
+        state.set_source(PathBuf::from("C:/art/page.png"), RgbImage::new(1, 1));
+        assert!(state.nodes.iter().any(|node| matches!(
+            &node.options,
+            NodeOptions::Source { mode, .. } if mode == "gray"
+        )));
+    }
+
+    #[test]
     fn adding_nodes_keeps_the_writer_last() {
         let mut state = state();
         let output_id = state
@@ -823,6 +1312,71 @@ mod tests {
             state.failure,
             Some(Failure::Run(RunError::Backend { .. }))
         ));
+    }
+
+    #[test]
+    fn folder_preset_scans_the_queue_and_exports_folders() {
+        let dir = std::env::temp_dir().join(format!("mangascale-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let input = dir.join("in");
+        let output = dir.join("out");
+        std::fs::create_dir_all(&input).unwrap();
+        std::fs::create_dir_all(&output).unwrap();
+        RgbImage::new(4, 3).save(input.join("b.png")).unwrap();
+        RgbImage::new(2, 2).save(input.join("a.jpg")).unwrap();
+        let model = dir.join("model.onnx");
+        std::fs::write(&model, b"").unwrap();
+        let preset = serde_json::json!([
+            {"type": "folder_reader", "options": {"path": input, "recursive": false, "mode": "rgb"}},
+            {"type": "upscale", "options": {"model": model, "tiler": "exact", "exact_tiler_size": 256, "dtype": "F32"}},
+            {"type": "folder_writer", "options": {"path": output, "format": "jpeg"}}
+        ])
+        .to_string();
+        let mut state = state();
+        let report = state.import_preset(&preset).unwrap();
+        assert!(report.folder);
+        assert!(state.is_folder_source());
+        assert_eq!(state.queue.len(), 2);
+        assert!(state.queue.iter().all(|item| {
+            item.output
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("jpg"))
+        }));
+        assert!(state.queue[0].output.starts_with(&output));
+        assert_eq!(state.issues, Vec::new());
+
+        let exported = state.export_preset_text();
+        let reopened = pipeline::preset::parse_preset_lenient(&exported).unwrap();
+        assert!(matches!(reopened.nodes[0], PresetNode::FolderReader { .. }));
+        assert!(matches!(
+            reopened.nodes[2],
+            PresetNode::FolderWriter {
+                format: pipeline::OutputFormat::Jpeg,
+                ..
+            }
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unsupported_nodes_survive_import_and_export() {
+        let dir = std::env::temp_dir().join(format!("mangascale-extras-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("in.png");
+        RgbImage::new(1, 1).save(&image).unwrap();
+        let preset = serde_json::json!([
+            {"type": "file_reader", "options": {"path": image}},
+            {"type": "level", "options": {"gamma": 1.2}},
+            {"type": "file_writer", "options": {"path": dir.join("out.png")}}
+        ])
+        .to_string();
+        let mut state = state();
+        let report = state.import_preset(&preset).unwrap();
+        assert_eq!(report.unsupported, vec!["level".to_string()]);
+        let exported = state.export_preset_text();
+        assert!(exported.contains("\"level\""));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

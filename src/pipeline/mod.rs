@@ -57,6 +57,12 @@ impl OutputFormat {
 pub enum NodeOptions {
     Source {
         path: Option<PathBuf>,
+        /// Read every supported image in `path` when it is a directory.
+        folder: bool,
+        recursive: bool,
+        /// Reference reader mode (`rgb`, `gray`, `dynamic`). The native
+        /// decoder always produces RGB; this is kept for preset round-trips.
+        mode: String,
     },
     Resize {
         percent: u32,
@@ -69,6 +75,8 @@ pub enum NodeOptions {
     Output {
         path: Option<PathBuf>,
         format: OutputFormat,
+        /// Treat `path` as a directory and write one file per input.
+        folder: bool,
     },
 }
 
@@ -115,7 +123,15 @@ impl Node {
 /// A runnable starting pipeline: read one image, upscale it, write the result.
 pub fn default_nodes() -> Vec<Node> {
     vec![
-        Node::new(1, NodeOptions::Source { path: None }),
+        Node::new(
+            1,
+            NodeOptions::Source {
+                path: None,
+                folder: false,
+                recursive: false,
+                mode: "rgb".to_string(),
+            },
+        ),
         Node::new(
             2,
             NodeOptions::Upscale {
@@ -129,6 +145,7 @@ pub fn default_nodes() -> Vec<Node> {
             NodeOptions::Output {
                 path: None,
                 format: OutputFormat::Png,
+                folder: false,
             },
         ),
     ]
@@ -146,6 +163,8 @@ pub enum Issue {
     ModelNotFound(PathBuf),
     ModelNotOnnx(PathBuf),
     InvalidResize(u32),
+    SourceEmpty,
+    OutputNotFolder(PathBuf),
 }
 
 /// Everything that stops a run before or during processing.
@@ -207,14 +226,19 @@ pub fn validate(nodes: &[Node]) -> Vec<Issue> {
     let enabled = nodes.iter().filter(|node| node.enabled);
 
     let mut sources = enabled.clone().filter_map(|node| match &node.options {
-        NodeOptions::Source { path } => Some(path),
+        NodeOptions::Source { path, folder, .. } => Some((path, *folder)),
         _ => None,
     });
     match sources.next() {
         None => issues.push(Issue::NoSourceNode),
-        Some(None) => issues.push(Issue::NoSourceFile),
-        Some(Some(path)) => {
-            if !path.is_file() {
+        Some((None, _)) => issues.push(Issue::NoSourceFile),
+        Some((Some(path), folder)) => {
+            let exists = if folder {
+                path.is_dir()
+            } else {
+                path.is_file()
+            };
+            if !exists {
                 issues.push(Issue::SourceNotFound(path.clone()));
             }
         }
@@ -244,14 +268,23 @@ pub fn validate(nodes: &[Node]) -> Vec<Issue> {
         .iter()
         .filter(|node| node.enabled)
         .filter_map(|node| match &node.options {
-            NodeOptions::Output { path, .. } => Some(path),
+            NodeOptions::Output { path, folder, .. } => Some((path, *folder)),
             _ => None,
         })
         .collect();
     if outputs.is_empty() {
         issues.push(Issue::NoOutputNode);
-    } else if outputs.iter().any(|path| path.is_none()) {
+    } else if outputs.iter().any(|(path, _)| path.is_none()) {
         issues.push(Issue::NoOutputPath);
+    } else {
+        for (path, folder) in outputs {
+            if let Some(path) = path
+                && path.exists()
+                && (folder != path.is_dir())
+            {
+                issues.push(Issue::OutputNotFolder(path.clone()));
+            }
+        }
     }
 
     issues
@@ -273,6 +306,23 @@ pub fn run(
     }
 
     let mut image = source.clone();
+    if nodes.iter().any(|node| {
+        node.enabled
+            && matches!(
+                &node.options,
+                NodeOptions::Source {
+                    mode,
+                    ..
+                } if mode == "gray"
+            )
+    }) {
+        for pixel in image.pixels_mut() {
+            let [r, g, b] = pixel.0;
+            let luma = (0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b))
+                .round() as u8;
+            *pixel = image::Rgb([luma, luma, luma]);
+        }
+    }
     let mut written: Option<(PathBuf, u32, u32)> = None;
 
     for node in nodes.iter().filter(|node| node.enabled) {
@@ -295,7 +345,7 @@ pub fn run(
                 progress(Progress::Stage(Stage::Upscale));
                 image = backend.upscale(&image, *tiler, *tile, progress, cancel)?;
             }
-            NodeOptions::Output { path, format } => {
+            NodeOptions::Output { path, format, .. } => {
                 let Some(path) = path else {
                     return Err(RunError::Invalid(vec![Issue::NoOutputPath]));
                 };
@@ -443,6 +493,9 @@ mod tests {
         let mut nodes = default_nodes();
         nodes[0].options = NodeOptions::Source {
             path: Some(input.clone()),
+            folder: false,
+            recursive: false,
+            mode: "rgb".to_string(),
         };
         nodes[1].options = NodeOptions::Upscale {
             model: Some(model),
@@ -452,6 +505,7 @@ mod tests {
         nodes[2].options = NodeOptions::Output {
             path: Some(output.clone()),
             format: OutputFormat::Png,
+            folder: false,
         };
 
         let mut progress = Vec::new();
@@ -482,13 +536,22 @@ mod tests {
         let image = RgbImage::from_pixel(20, 10, image::Rgb([9, 8, 7]));
         image.save(&input).unwrap();
         let nodes = vec![
-            Node::new(1, NodeOptions::Source { path: Some(input) }),
+            Node::new(
+                1,
+                NodeOptions::Source {
+                    path: Some(input),
+                    folder: false,
+                    recursive: false,
+                    mode: "rgb".to_string(),
+                },
+            ),
             Node::new(2, NodeOptions::Resize { percent: 50 }),
             Node::new(
                 3,
                 NodeOptions::Output {
                     path: Some(output.clone()),
                     format: OutputFormat::Png,
+                    folder: false,
                 },
             ),
         ];
@@ -498,6 +561,41 @@ mod tests {
         assert_eq!((outcome.width, outcome.height), (10, 5));
         let saved = image::open(&output).unwrap().to_rgb8();
         assert_eq!(saved.dimensions(), (10, 5));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn gray_source_mode_writes_neutral_pixels() {
+        let dir = temp_dir();
+        let output = dir.join("gray.png");
+        let input = dir.join("in.png");
+        let image = RgbImage::from_pixel(1, 1, image::Rgb([200, 100, 50]));
+        image.save(&input).unwrap();
+        let nodes = vec![
+            Node::new(
+                1,
+                NodeOptions::Source {
+                    path: Some(input),
+                    folder: false,
+                    recursive: false,
+                    mode: "gray".to_string(),
+                },
+            ),
+            Node::new(
+                2,
+                NodeOptions::Output {
+                    path: Some(output.clone()),
+                    format: OutputFormat::Png,
+                    folder: false,
+                },
+            ),
+        ];
+        let mut backend = PassthroughBackend;
+        let cancel = AtomicBool::new(false);
+        run(&nodes, &image, &mut backend, &mut |_| {}, &cancel).unwrap();
+        let saved = image::open(&output).unwrap().to_rgb8();
+        let pixel = saved.get_pixel(0, 0);
+        assert_eq!(pixel.0, [118, 118, 118]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -512,12 +610,16 @@ mod tests {
                 NodeOptions::Output {
                     path: Some(output.clone()),
                     format: OutputFormat::Png,
+                    folder: false,
                 },
             ),
             Node::new(
                 2,
                 NodeOptions::Source {
                     path: Some(PathBuf::from("Cargo.toml")),
+                    folder: false,
+                    recursive: false,
+                    mode: "rgb".to_string(),
                 },
             ),
         ];
@@ -537,7 +639,15 @@ mod tests {
         let source = dir.join("in.png");
         RgbImage::new(1, 1).save(&source).unwrap();
         let nodes = vec![
-            Node::new(1, NodeOptions::Source { path: Some(source) }),
+            Node::new(
+                1,
+                NodeOptions::Source {
+                    path: Some(source),
+                    folder: false,
+                    recursive: false,
+                    mode: "rgb".to_string(),
+                },
+            ),
             Node::new(
                 2,
                 NodeOptions::Upscale {
@@ -551,6 +661,7 @@ mod tests {
                 NodeOptions::Output {
                     path: Some(dir.join("out.png")),
                     format: OutputFormat::Png,
+                    folder: false,
                 },
             ),
         ];
@@ -575,12 +686,21 @@ mod tests {
     #[test]
     fn validate_reports_missing_pieces() {
         let nodes = vec![
-            Node::new(1, NodeOptions::Source { path: None }),
+            Node::new(
+                1,
+                NodeOptions::Source {
+                    path: None,
+                    folder: false,
+                    recursive: false,
+                    mode: "rgb".to_string(),
+                },
+            ),
             Node::new(
                 2,
                 NodeOptions::Output {
                     path: None,
                     format: OutputFormat::Png,
+                    folder: false,
                 },
             ),
         ];

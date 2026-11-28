@@ -1,12 +1,13 @@
-//! Compatibility boundary: what the reference editor and runner define that
-//! MangaScale reads but does not execute itself.
+//! Compatibility boundary: reference manifests, wire frames and the optional
+//! worker-plugin host boundary.
 //!
-//! The manifest reader accepts the reference plugin contract and classifies
-//! what a plugin would need to run. This build has no JavaScript host, so a
-//! valid manifest is not evidence that the plugin runs: nothing here claims
-//! that, and the classifier names the missing capability.
+//! The manifest reader classifies what a plugin needs. Page plugins still need
+//! a browser host; worker plugins can be executed by the optional Node host in
+//! `compat-host/`, which the base GPUI package does not embed.
 
 use std::collections::BTreeMap;
+
+pub mod protocol;
 
 use serde_json::Value;
 

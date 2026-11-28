@@ -7,13 +7,14 @@ mod theme;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::TryRecvError;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Application, Bounds, ClickEvent, Context, CursorStyle, FocusHandle,
-    FontWeight, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render,
-    SharedString, Task, Window, WindowBounds, WindowOptions, actions, div, img, px, rgb, size,
+    AnyElement, App, Application, Bounds, ClickEvent, Context, CursorStyle, ExternalPaths,
+    FocusHandle, FontWeight, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ObjectFit, Render, ScrollDelta, ScrollWheelEvent, SharedString, Task, Window, WindowBounds,
+    WindowOptions, actions, div, img, px, relative, rgb, size,
 };
 use image::{Frame, RgbImage, RgbaImage};
 
@@ -28,9 +29,12 @@ actions!(
     mangascale,
     [
         OpenImage,
+        OpenFolder,
         RunPipeline,
         CancelRun,
         SaveResult,
+        SavePreset,
+        ResetPreview,
         SelectPrevious,
         SelectNext
     ]
@@ -64,6 +68,9 @@ pub fn run() {
     Application::new().run(move |cx: &mut App| {
         cx.bind_keys([
             KeyBinding::new("ctrl-o", OpenImage, Some("Workspace")),
+            KeyBinding::new("ctrl-shift-o", OpenFolder, Some("Workspace")),
+            KeyBinding::new("ctrl-shift-s", SavePreset, Some("Workspace")),
+            KeyBinding::new("ctrl-0", ResetPreview, Some("Workspace")),
             KeyBinding::new("ctrl-r", RunPipeline, Some("Workspace")),
             KeyBinding::new("f5", RunPipeline, Some("Workspace")),
             KeyBinding::new("escape", CancelRun, Some("Workspace")),
@@ -108,12 +115,14 @@ pub fn run() {
 enum PreviewTab {
     Source,
     Result,
+    Compare,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InspectorTab {
     Node,
     Settings,
+    Queue,
 }
 
 enum Notice {
@@ -123,8 +132,17 @@ enum Notice {
     Imported(app::ImportReport),
     PresetFailed(crate::pipeline::preset::PresetError),
     Plugin { name: String, host: HostRequirement },
+    PluginApplied(String),
+    PluginCannotRun(HostRequirement),
+    PluginHostMissing,
+    PluginRunFailed(String),
     PluginFailed(ManifestError),
     FileTooLarge(PathBuf),
+    QueueEmpty,
+    PresetSaved(PathBuf),
+    QueueTruncated,
+    DropOne,
+    Busy,
 }
 
 struct Workspace {
@@ -146,6 +164,13 @@ struct Workspace {
     left_width: f32,
     right_width: f32,
     resizing: Option<Resize>,
+    zoom: f32,
+    pan: (f32, f32),
+    source_dims: Option<(u32, u32)>,
+    result_dims: Option<(u32, u32)>,
+    preview_drag: Option<(f32, f32, f32, f32)>,
+    queue_selected: Option<usize>,
+    batch_poll_task: Option<Task<()>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -190,9 +215,16 @@ impl Workspace {
             left_width: 252.0,
             right_width: 330.0,
             resizing: None,
+            zoom: 1.0,
+            pan: (0., 0.),
+            source_dims: None,
+            result_dims: None,
+            preview_drag: None,
+            queue_selected: None,
+            batch_poll_task: None,
         };
         if let Some(path) = initial_image {
-            workspace.load_source(path, cx);
+            workspace.load_source(path, cx, true);
         }
         workspace
     }
@@ -203,7 +235,18 @@ impl Workspace {
 
     // --- image loading -------------------------------------------------
 
-    fn load_source(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    fn load_source(&mut self, path: PathBuf, cx: &mut Context<Self>, marks_baseline: bool) {
+        if self.state.running.is_some() || self.state.batch_job.is_some() {
+            self.notice = Some(Notice::Busy);
+            cx.notify();
+            return;
+        }
+        self.result_preview = None;
+        self.result_dims = None;
+        self.source_dims = None;
+        self.queue_selected = None;
+        self.zoom = 1.0;
+        self.pan = (0., 0.);
         self.loading_image = true;
         self.load_generation += 1;
         let generation = self.load_generation;
@@ -226,8 +269,13 @@ impl Workspace {
                 workspace.loading_image = false;
                 match result {
                     Ok((image, preview)) => {
+                        workspace.source_dims = Some(image.dimensions());
                         workspace.state.set_source(path, image);
+                        if marks_baseline {
+                            workspace.state.mark_preset_saved();
+                        }
                         workspace.source_preview = Some(render_image(&preview));
+                        workspace.result_dims = None;
                         workspace.preview_tab = PreviewTab::Source;
                     }
                     Err(error) => workspace.state.source_error = Some(error),
@@ -239,7 +287,93 @@ impl Workspace {
         .detach();
     }
 
+    fn load_folder(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.state.running.is_some() || self.state.batch_job.is_some() {
+            self.notice = Some(Notice::Busy);
+            cx.notify();
+            return;
+        }
+        let mode = self
+            .state
+            .nodes
+            .iter()
+            .find_map(|node| match &node.options {
+                NodeOptions::Source { mode, .. } => Some(mode.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| "rgb".to_string());
+        let truncated = self.state.set_folder_source(path, false, mode);
+        if truncated {
+            self.notice = Some(Notice::QueueTruncated);
+        }
+        self.inspector_tab = InspectorTab::Queue;
+        self.source_preview = None;
+        self.result_preview = None;
+        self.source_dims = None;
+        self.result_dims = None;
+        self.zoom = 1.0;
+        self.pan = (0., 0.);
+        self.preview_tab = PreviewTab::Source;
+        self.queue_selected = if self.state.queue.is_empty() {
+            None
+        } else {
+            Some(0)
+        };
+        if let Some(item) = self.state.queue.first() {
+            self.load_queue_preview(item.input.clone(), cx);
+        } else {
+            self.loading_image = false;
+            cx.notify();
+        }
+    }
+
+    fn load_queue_preview(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.loading_image = true;
+        self.load_generation += 1;
+        let generation = self.load_generation;
+        self.state.source_error = None;
+        cx.notify();
+        let decode_path = path.clone();
+        let task = cx.background_spawn(async move { app::decode_image(&decode_path) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |workspace, cx| {
+                if workspace.load_generation != generation {
+                    return;
+                }
+                workspace.loading_image = false;
+                match result {
+                    Ok(image) => {
+                        workspace.source_dims = Some(image.dimensions());
+                        workspace.source_preview = Some(render_image(&app::preview(&image)));
+                    }
+                    Err(error) => workspace.state.source_error = Some(error),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn pick_folder(&mut self, cx: &mut Context<Self>) {
+        let title = self.strings().pick_folder;
+        if let Some(path) = pick_folder_dialog(title) {
+            self.load_folder(path, cx);
+        }
+    }
+
+    fn reset_preview(&mut self) {
+        self.zoom = 1.0;
+        self.pan = (0., 0.);
+    }
+
     fn refresh_result_preview(&mut self) {
+        self.result_dims = self
+            .state
+            .result
+            .as_ref()
+            .map(|result| (result.summary.width, result.summary.height));
         self.result_preview = self
             .state
             .result
@@ -250,7 +384,7 @@ impl Workspace {
     fn pick_source(&mut self, cx: &mut Context<Self>) {
         let title = self.strings().pick_image;
         if let Some(path) = pick_image_file(title) {
-            self.load_source(path, cx);
+            self.load_source(path, cx, false);
         }
     }
 
@@ -264,6 +398,19 @@ impl Workspace {
     }
 
     fn pick_output(&mut self, node_id: u64, current: Option<&PathBuf>, cx: &mut Context<Self>) {
+        let folder = self
+            .state
+            .nodes
+            .iter()
+            .find(|node| node.id == node_id)
+            .is_some_and(|node| matches!(node.options, NodeOptions::Output { folder: true, .. }));
+        if folder {
+            if let Some(path) = pick_folder_dialog(self.strings().pick_output) {
+                self.state.set_output_path(node_id, path);
+                cx.notify();
+            }
+            return;
+        }
         let title = self.strings().pick_output;
         let suggested = current
             .and_then(|path| path.file_name())
@@ -280,11 +427,25 @@ impl Workspace {
     // --- run control ---------------------------------------------------
 
     fn can_run(&self) -> bool {
-        self.state.running.is_none() && self.state.source.is_some() && self.state.issues.is_empty()
+        if !self.state.issues.is_empty() || self.state.batch_job.is_some() {
+            return false;
+        }
+        if self.state.is_folder_source() {
+            self.state
+                .queue
+                .iter()
+                .any(|item| !matches!(item.status, app::batch::QueueStatus::Done { .. }))
+        } else {
+            self.state.running.is_none() && self.state.source.is_some()
+        }
     }
 
     fn start_run(&mut self, cx: &mut Context<Self>) {
-        if self.state.running.is_some() {
+        if self.state.is_folder_source() {
+            self.start_batch_run(None, cx);
+            return;
+        }
+        if self.state.running.is_some() || self.state.batch_job.is_some() {
             return;
         }
         // The DLL may have appeared after startup; a run retries the lookup.
@@ -313,6 +474,135 @@ impl Workspace {
                 self.state.issues = issues;
                 cx.notify();
             }
+        }
+    }
+
+    fn start_batch_run(&mut self, indices: Option<Vec<usize>>, cx: &mut Context<Self>) {
+        if self.state.batch_job.is_some() {
+            return;
+        }
+        self.runtime = inference::runtime_status();
+        match self.state.batch_request(indices) {
+            Ok(request) if !request.items.is_empty() => {
+                let total = request.items.len();
+                for (index, _, _) in &request.items {
+                    if let Some(item) = self.state.queue.get_mut(*index) {
+                        item.status = app::batch::QueueStatus::Pending;
+                    }
+                }
+                let job = app::batch::start_batch(request);
+                let cancel = Arc::clone(&job.cancel);
+                self.state.batch = Some(app::BatchView {
+                    current: None,
+                    total,
+                    done: 0,
+                    failed: 0,
+                    model_loading: true,
+                    device: None,
+                    stage: Stage::Decode,
+                    tiles_done: 0,
+                    tiles_total: 0,
+                    started: Instant::now(),
+                    finished: false,
+                    cancelled: false,
+                    cancel,
+                });
+                self.state.batch_job = Some(job);
+                self.state.batch_preview = None;
+                self.state.failure = None;
+                self.state.cancelled = false;
+                self.result_preview = None;
+                self.preview_tab = PreviewTab::Source;
+                self.zoom = 1.0;
+                self.pan = (0., 0.);
+                self.notice = None;
+                self.spawn_batch_poll(cx);
+                cx.notify();
+            }
+            Ok(_) => {
+                self.notice = Some(Notice::QueueEmpty);
+                cx.notify();
+            }
+            Err(issues) => {
+                self.state.issues = issues;
+                cx.notify();
+            }
+        }
+    }
+
+    fn retry_failed(&mut self, cx: &mut Context<Self>) {
+        let indices: Vec<usize> = self
+            .state
+            .queue
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| matches!(item.status, app::batch::QueueStatus::Failed(_)))
+            .map(|(index, _)| index)
+            .collect();
+        if indices.is_empty() {
+            return;
+        }
+        self.start_batch_run(Some(indices), cx);
+    }
+
+    fn spawn_batch_poll(&mut self, cx: &mut Context<Self>) {
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(40))
+                    .await;
+                let Ok(done) = this.update(cx, |workspace, cx| {
+                    workspace.drain_batch_events(cx);
+                    cx.notify();
+                    workspace.state.batch_job.is_none()
+                }) else {
+                    break;
+                };
+                if done {
+                    break;
+                }
+            }
+        });
+        self.batch_poll_task = Some(task);
+    }
+
+    fn drain_batch_events(&mut self, cx: &mut Context<Self>) {
+        let mut finished = false;
+        let mut disconnected = false;
+        let mut events = Vec::new();
+        if let Some(job) = self.state.batch_job.as_ref() {
+            loop {
+                match job.events.try_recv() {
+                    Ok(event) => events.push(event),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        for event in events {
+            if let app::batch::BatchEvent::FileDone { index, preview, .. } = &event {
+                if let app::batch::BatchEvent::FileDone { width, height, .. } = &event {
+                    self.result_dims = Some((*width, *height));
+                }
+                self.result_preview = Some(render_image(preview));
+                self.preview_tab = PreviewTab::Result;
+                self.queue_selected = Some(*index);
+                if let Some(item) = self.state.queue.get(*index) {
+                    let input = item.input.clone();
+                    self.load_queue_preview(input, cx);
+                }
+            }
+            finished |= self.state.apply_batch_event(event);
+        }
+        if disconnected {
+            self.state.fail_batch_thread();
+            finished = true;
+        }
+        if finished {
+            self.state.batch_job = None;
         }
     }
 
@@ -370,10 +660,13 @@ impl Workspace {
     }
 
     fn cancel_run(&mut self, cx: &mut Context<Self>) {
+        if let Some(job) = &self.state.batch_job {
+            job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         if let Some(running) = &self.state.running {
             running.cancel();
-            cx.notify();
         }
+        cx.notify();
     }
 
     fn save_result(&mut self, cx: &mut Context<Self>) {
@@ -434,7 +727,34 @@ impl Workspace {
         }
     }
 
+    fn save_preset(&mut self, cx: &mut Context<Self>) {
+        let title = self.strings().save_preset;
+        let start = self
+            .state
+            .source_path
+            .as_ref()
+            .and_then(|path| path.parent().map(Path::to_path_buf));
+        let Some(path) = pick_save_file(title, "preset.json", start.as_deref()) else {
+            return;
+        };
+        let text = self.state.export_preset_text();
+        let write = std::fs::write(&path, text);
+        if write.is_ok() {
+            self.state.mark_preset_saved();
+        }
+        self.notice = Some(match write {
+            Ok(()) => Notice::PresetSaved(path),
+            Err(error) => Notice::Settings(error.to_string()),
+        });
+        cx.notify();
+    }
+
     fn import_preset(&mut self, cx: &mut Context<Self>) {
+        if self.state.running.is_some() || self.state.batch_job.is_some() {
+            self.notice = Some(Notice::Busy);
+            cx.notify();
+            return;
+        }
         let title = self.strings().import_preset;
         let Some(path) = pick_preset_file(title) else {
             return;
@@ -454,30 +774,185 @@ impl Workspace {
             }
         };
         match self.state.import_preset(&text) {
-            Ok(report) => {
-                self.notice = Some(Notice::Imported(report));
-                self.result_preview = None;
-                self.preview_tab = PreviewTab::Source;
-                let source = self
-                    .state
-                    .nodes
-                    .iter()
-                    .find_map(|node| match &node.options {
-                        NodeOptions::Source { path } => path.clone(),
-                        _ => None,
-                    });
-                match source {
-                    Some(source)
-                        if self.state.source_path.as_ref() != Some(&source) && source.is_file() =>
-                    {
-                        self.load_source(source, cx);
-                    }
-                    _ => {}
-                }
-            }
+            Ok(report) => self.apply_imported(report, cx),
             Err(error) => self.notice = Some(Notice::PresetFailed(error)),
         }
         cx.notify();
+    }
+
+    fn apply_imported(&mut self, report: app::ImportReport, cx: &mut Context<Self>) {
+        self.notice = Some(Notice::Imported(report));
+        self.source_preview = None;
+        self.result_preview = None;
+        self.source_dims = None;
+        self.result_dims = None;
+        self.zoom = 1.0;
+        self.pan = (0., 0.);
+        self.preview_tab = PreviewTab::Source;
+        if self.state.is_folder_source() {
+            self.inspector_tab = InspectorTab::Queue;
+            self.queue_selected = if self.state.queue.is_empty() {
+                None
+            } else {
+                Some(0)
+            };
+            if let Some(item) = self.state.queue.first() {
+                self.load_queue_preview(item.input.clone(), cx);
+            }
+        } else {
+            let source = self
+                .state
+                .nodes
+                .iter()
+                .find_map(|node| match &node.options {
+                    NodeOptions::Source { path, .. } => path.clone(),
+                    _ => None,
+                });
+            match source {
+                Some(source)
+                    if self.state.source_path.as_ref() != Some(&source) && source.is_file() =>
+                {
+                    self.load_source(source, cx, true);
+                }
+                _ => {}
+            }
+        }
+        cx.notify();
+    }
+
+    fn apply_plugin(&mut self, cx: &mut Context<Self>) {
+        if self.state.running.is_some() || self.state.batch_job.is_some() {
+            self.notice = Some(Notice::Busy);
+            cx.notify();
+            return;
+        }
+        let Some(manifest_path) = pick_plugin_manifest(self.strings().apply_plugin) else {
+            return;
+        };
+        let manifest_path = absolute_path(&manifest_path);
+        let bytes = match std::fs::read(&manifest_path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.notice = Some(Notice::PluginRunFailed(error.to_string()));
+                cx.notify();
+                return;
+            }
+        };
+        if bytes.len() > compat::MAX_MANIFEST_BYTES {
+            self.notice = Some(Notice::PluginFailed(ManifestError::TooLarge(bytes.len())));
+            cx.notify();
+            return;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let manifest = match compat::parse_manifest(&text) {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                self.notice = Some(Notice::PluginFailed(error));
+                cx.notify();
+                return;
+            }
+        };
+        if manifest.sandbox != compat::Sandbox::Worker
+            || !manifest.caps.iter().any(|cap| cap == "pipeline")
+        {
+            self.notice = Some(Notice::PluginCannotRun(compat::host_requirement(&manifest)));
+            cx.notify();
+            return;
+        }
+        let Some(host) = plugin_host_path() else {
+            self.notice = Some(Notice::PluginHostMissing);
+            cx.notify();
+            return;
+        };
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default();
+        let temp =
+            std::env::temp_dir().join(format!("mangascale-plugin-{}-{stamp}", std::process::id()));
+        if let Err(error) = std::fs::create_dir_all(&temp) {
+            self.notice = Some(Notice::PluginRunFailed(error.to_string()));
+            cx.notify();
+            return;
+        }
+        let config_path = temp.join("config-in.json");
+        let output_path = temp.join("config-out.json");
+        if let Err(error) = std::fs::write(&config_path, self.state.export_preset_text()) {
+            let _ = std::fs::remove_dir_all(&temp);
+            self.notice = Some(Notice::PluginRunFailed(error.to_string()));
+            cx.notify();
+            return;
+        }
+        let plugin_dir = manifest_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        let host_dir = host.parent().map(Path::to_path_buf).unwrap_or_default();
+        let node = std::env::var("MANGASCALE_NODE").unwrap_or_else(|_| "node".to_string());
+        let name = manifest.name.clone();
+        let args = vec![
+            "--experimental-permission".to_string(),
+            "--allow-worker".to_string(),
+            format!("--allow-fs-read={}", plugin_dir.display()),
+            format!("--allow-fs-read={}", host_dir.display()),
+            format!("--allow-fs-read={}", temp.display()),
+            format!("--allow-fs-write={}", temp.display()),
+            host.to_string_lossy().into_owned(),
+            manifest_path.to_string_lossy().into_owned(),
+            config_path.to_string_lossy().into_owned(),
+            output_path.to_string_lossy().into_owned(),
+        ];
+        self.notice = None;
+        cx.notify();
+        let task = cx.background_spawn(async move {
+            let output = std::process::Command::new(node).args(&args).output();
+            let result = match output {
+                Ok(output) if output.status.success() => {
+                    std::fs::read_to_string(&output_path).map_err(|error| error.to_string())
+                }
+                Ok(output) => {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    let lines: Vec<&str> = stderr
+                        .lines()
+                        .filter(|line| {
+                            !line.contains("SecurityWarning")
+                                && !line.starts_with("(Use ")
+                                && !line.starts_with("(node:")
+                        })
+                        .collect();
+                    let detail = lines
+                        .iter()
+                        .find_map(|line| line.strip_prefix("plugin host: "))
+                        .or_else(|| lines.first().copied())
+                        .unwrap_or("plugin host failed")
+                        .to_string();
+                    Err(detail)
+                }
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = std::fs::remove_dir_all(&temp);
+            result
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |workspace, cx| {
+                match result {
+                    Ok(text) => match workspace.state.import_preset(&text) {
+                        Ok(report) => {
+                            workspace.apply_imported(report, cx);
+                            workspace.notice = Some(Notice::PluginApplied(name));
+                        }
+                        Err(error) => {
+                            workspace.notice = Some(Notice::PresetFailed(error));
+                        }
+                    },
+                    Err(detail) => workspace.notice = Some(Notice::PluginRunFailed(detail)),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn check_plugin(&mut self, cx: &mut Context<Self>) {
@@ -523,6 +998,19 @@ impl Workspace {
 
     fn open_image(&mut self, _: &OpenImage, _: &mut Window, cx: &mut Context<Self>) {
         self.pick_source(cx);
+    }
+
+    fn open_folder_action(&mut self, _: &OpenFolder, _: &mut Window, cx: &mut Context<Self>) {
+        self.pick_folder(cx);
+    }
+
+    fn save_preset_action(&mut self, _: &SavePreset, _: &mut Window, cx: &mut Context<Self>) {
+        self.save_preset(cx);
+    }
+
+    fn reset_preview_action(&mut self, _: &ResetPreview, _: &mut Window, cx: &mut Context<Self>) {
+        self.reset_preview();
+        cx.notify();
     }
 
     fn run_pipeline(&mut self, _: &RunPipeline, _: &mut Window, cx: &mut Context<Self>) {
@@ -607,7 +1095,7 @@ impl Workspace {
 
     // --- rendering -----------------------------------------------------
 
-    fn header(&mut self) -> impl IntoElement {
+    fn header(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.strings();
         let device = self.state.settings.device;
         let device_label = match device {
@@ -635,13 +1123,23 @@ impl Workspace {
                             .text_lg()
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(t.app_title),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(theme::MUTED))
-                            .child(t.app_kicker),
                     ),
+            )
+            .child(
+                button(t.choose_image, false, true)
+                    .id("header-open-image")
+                    .hover(|style| style.border_color(rgb(theme::BORDER_STRONG)))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.pick_source(cx);
+                    })),
+            )
+            .child(
+                button(t.open_folder, false, true)
+                    .id("header-open-folder")
+                    .hover(|style| style.border_color(rgb(theme::BORDER_STRONG)))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.pick_folder(cx);
+                    })),
             )
             .child(div().flex_1())
             .child(
@@ -658,37 +1156,6 @@ impl Workspace {
                     .text_color(rgb(theme::MUTED))
                     .child(format!("{}: {device_label}", t.device)),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .px(px(10.))
-                    .py(px(4.))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(rgb(theme::BORDER))
-                    .text_xs()
-                    .child(
-                        div()
-                            .size(px(6.))
-                            .rounded_full()
-                            .bg(if self.runtime.loaded {
-                                rgb(theme::SUCCESS)
-                            } else {
-                                rgb(theme::DANGER)
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_color(rgb(theme::MUTED))
-                            .child(if self.runtime.loaded {
-                                format!("{} {}", t.runtime, t.runtime_ready)
-                            } else {
-                                format!("{} {}", t.runtime, t.runtime_missing)
-                            }),
-                    ),
-            )
     }
 
     fn node_label(&self, kind: NodeKind) -> &'static str {
@@ -704,7 +1171,7 @@ impl Workspace {
     fn node_detail(&self, node: &Node) -> String {
         let t = self.strings();
         match &node.options {
-            NodeOptions::Source { path } => path
+            NodeOptions::Source { path, .. } => path
                 .as_ref()
                 .and_then(|path| path.file_name())
                 .map(|name| name.to_string_lossy().into_owned())
@@ -721,7 +1188,7 @@ impl Workspace {
                     Tiler::Max => format!("{model} · {}", t.tiling_max),
                 }
             }
-            NodeOptions::Output { path, format } => {
+            NodeOptions::Output { path, format, .. } => {
                 let extension = match format {
                     OutputFormat::Png => t.format_png,
                     OutputFormat::Jpeg => t.format_jpeg,
@@ -956,35 +1423,29 @@ impl Workspace {
             )
     }
 
-    fn preview_pane(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn preview_pane(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.strings();
         let source_active = self.preview_tab == PreviewTab::Source;
-        let preview = if source_active {
-            self.source_preview.clone()
-        } else {
-            self.result_preview.clone()
+        let compare = self.preview_tab == PreviewTab::Compare;
+        let has_result = self.result_preview.is_some();
+        let preview = match self.preview_tab {
+            PreviewTab::Source => self.source_preview.clone(),
+            PreviewTab::Result | PreviewTab::Compare => self.result_preview.clone(),
         };
-        let badge = if source_active {
-            self.state
-                .source
-                .as_ref()
-                .map(|image| format!("{}×{}", image.width(), image.height()))
-        } else {
-            self.state
-                .result
-                .as_ref()
-                .map(|result| format!("{}×{}", result.summary.width, result.summary.height))
-        };
-
+        let badge = match self.preview_tab {
+            PreviewTab::Source => self.source_dims,
+            PreviewTab::Result | PreviewTab::Compare => self.result_dims,
+        }
+        .map(|(width, height)| format!("{width}×{height}"));
         let loading = self.loading_image;
-        // A decode failure must replace a previously shown page, not hide
-        // behind it; the result tab keeps showing its own result.
         let source_error = if source_active {
             self.state.source_error.clone()
         } else {
             None
         };
-        let body: AnyElement = if let Some(error) = source_error {
+
+        let body: AnyElement = if source_error.as_ref().is_some_and(|_| source_active) {
+            let error = source_error.unwrap();
             div()
                 .size_full()
                 .flex()
@@ -1000,11 +1461,96 @@ impl Workspace {
                     error.detail
                 ))
                 .into_any_element()
-        } else if let Some(image) = preview {
+        } else if compare {
+            let before = self.source_preview.clone();
+            let after = self.result_preview.clone();
             div()
                 .size_full()
-                .p(px(10.))
-                .child(img(image).size_full())
+                .flex()
+                .gap(px(6.))
+                .p(px(8.))
+                .child(self.compare_panel(t.compare_before, before))
+                .child(self.compare_panel(t.compare_after, after))
+                .into_any_element()
+        } else if let Some(image) = preview {
+            let size = image.size(0);
+            let width = size.width.0 as f32;
+            let height = size.height.0 as f32;
+            let viewport = window.viewport_size();
+            let available_width =
+                (f32::from(viewport.width) - self.left_width - self.right_width - 54.0).max(120.0);
+            let available_height = (f32::from(viewport.height) - 215.0).max(120.0);
+            let fit = (available_width / width).min(available_height / height);
+            let scale = fit * self.zoom;
+            let shown_width = (width * scale).max(1.0);
+            let shown_height = (height * scale).max(1.0);
+            div()
+                .id("preview-body")
+                .relative()
+                .flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .overflow_hidden()
+                .cursor(if self.zoom > 1.0 {
+                    CursorStyle::OpenHand
+                } else {
+                    CursorStyle::Arrow
+                })
+                .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
+                    let delta = match event.delta {
+                        ScrollDelta::Pixels(delta) => f32::from(delta.y),
+                        ScrollDelta::Lines(delta) => delta.y * 24.0,
+                    };
+                    let next = (this.zoom * (1.0 + delta * 0.0025)).clamp(1.0, 8.0);
+                    if (next - this.zoom).abs() > 0.001 {
+                        this.zoom = next;
+                        if this.zoom == 1.0 {
+                            this.pan = (0.0, 0.0);
+                        }
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &MouseDownEvent, _, _| {
+                        if this.zoom > 1.0 {
+                            this.preview_drag = Some((
+                                f32::from(event.position.x),
+                                f32::from(event.position.y),
+                                this.pan.0,
+                                this.pan.1,
+                            ));
+                        }
+                    }),
+                )
+                .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                    if let Some((start_x, start_y, pan_x, pan_y)) = this.preview_drag
+                        && event.dragging()
+                    {
+                        this.pan = (
+                            pan_x + f32::from(event.position.x) - start_x,
+                            pan_y + f32::from(event.position.y) - start_y,
+                        );
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, _| {
+                        this.preview_drag = None;
+                    }),
+                )
+                .child(
+                    img(image)
+                        .w(px(shown_width))
+                        .h(px(shown_height))
+                        .object_fit(ObjectFit::Contain)
+                        .flex_shrink_0()
+                        .relative()
+                        .left(px(self.pan.0))
+                        .top(px(self.pan.1)),
+                )
                 .into_any_element()
         } else if loading {
             div()
@@ -1023,14 +1569,37 @@ impl Workspace {
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .gap(px(6.))
+                .gap(px(8.))
                 .text_sm()
                 .text_color(rgb(theme::MUTED))
-                .child(if source_active {
+                .child(if self.state.is_folder_source() {
+                    t.queue_empty
+                } else if source_active {
                     t.preview_empty
                 } else {
                     t.preview_pending
                 })
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(6.))
+                        .child(
+                            button(t.choose_image, false, true)
+                                .id("empty-open-image")
+                                .hover(|style| style.border_color(rgb(theme::PRIMARY)))
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.pick_source(cx);
+                                })),
+                        )
+                        .child(
+                            button(t.open_folder, false, true)
+                                .id("empty-open-folder")
+                                .hover(|style| style.border_color(rgb(theme::PRIMARY)))
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.pick_folder(cx);
+                                })),
+                        ),
+                )
                 .into_any_element()
         };
 
@@ -1063,7 +1632,7 @@ impl Workspace {
                             })),
                     )
                     .child(
-                        self.segment(t.preview_result, !source_active)
+                        self.segment(t.preview_result, self.preview_tab == PreviewTab::Result)
                             .id("preview-result")
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -1071,7 +1640,38 @@ impl Workspace {
                                 cx.notify();
                             })),
                     )
+                    .when(has_result && self.source_preview.is_some(), |this| {
+                        this.child(
+                            self.segment(t.preview_compare, compare)
+                                .id("preview-compare")
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.preview_tab = PreviewTab::Compare;
+                                    cx.notify();
+                                })),
+                        )
+                    })
                     .child(div().flex_1())
+                    .when(self.zoom > 1.0 || self.pan != (0., 0.), |this| {
+                        this.child(
+                            div()
+                                .id("preview-fit")
+                                .cursor_pointer()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(rgb(theme::BORDER))
+                                .px(px(7.))
+                                .py(px(3.))
+                                .text_xs()
+                                .text_color(rgb(theme::MUTED))
+                                .hover(|style| style.border_color(rgb(theme::PRIMARY)))
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.reset_preview();
+                                    cx.notify();
+                                }))
+                                .child(t.fit),
+                        )
+                    })
                     .child(badge.map_or_else(
                         || div().text_xs().text_color(rgb(theme::MUTED)),
                         |badge| div().text_xs().text_color(rgb(theme::MUTED)).child(badge),
@@ -1087,7 +1687,35 @@ impl Workspace {
             .child(self.run_bar(cx))
     }
 
-    fn run_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn compare_panel(
+        &self,
+        label: &'static str,
+        image: Option<Arc<gpui::RenderImage>>,
+    ) -> AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .gap(px(4.))
+            .child(div().text_xs().text_color(rgb(theme::MUTED)).child(label))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .bg(rgb(theme::SURFACE))
+                    .rounded_md()
+                    .overflow_hidden()
+                    .children(image.map(|image| img(image).size_full())),
+            )
+            .into_any_element()
+    }
+
+    fn run_bar(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if self.state.is_folder_source() {
+            let batch = self.state.batch.clone();
+            return Self::batch_run_bar(self, batch, cx).into_any_element();
+        }
         let t = self.strings();
         let running = self.state.running.clone();
         let result = self.state.result.clone();
@@ -1100,7 +1728,6 @@ impl Workspace {
             .map(|issue| SharedString::from(i18n::issue_text(self.locale, issue)))
             .collect();
         let can_run = self.can_run();
-        let has_source = self.state.source.is_some();
 
         let status: AnyElement = if let Some(running) = &running {
             let stage = if running.model_loading {
@@ -1244,14 +1871,6 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(
-                        button(t.choose_image, false, has_source)
-                            .id("open-image")
-                            .hover(|style| style.border_color(rgb(theme::BORDER_STRONG)))
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.pick_source(cx);
-                            })),
-                    )
                     .child(div().flex_1())
                     .when(result.is_some(), |this| {
                         this.child(
@@ -1285,6 +1904,225 @@ impl Workspace {
                                 .hover(|style| style.opacity(0.9))
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.start_run(cx);
+                                })),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn batch_run_bar(
+        &mut self,
+        batch: Option<app::BatchView>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.strings();
+        let running = self.state.batch_job.is_some();
+        let failure_text = self.failure_text();
+        let current_name = batch
+            .as_ref()
+            .and_then(|batch| batch.current)
+            .and_then(|index| self.state.queue.get(index))
+            .map(|item| {
+                item.input
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            });
+        let tile_fraction = batch.as_ref().map_or(0.0, |batch| {
+            if batch.tiles_total > 0 {
+                batch.tiles_done as f32 / batch.tiles_total as f32
+            } else {
+                0.0
+            }
+        });
+        let total = self.state.queue.len().max(1);
+        let queue_done = self
+            .state
+            .queue
+            .iter()
+            .filter(|item| matches!(item.status, app::batch::QueueStatus::Done { .. }))
+            .count();
+        let done = queue_done;
+        let failed = batch.as_ref().map(|batch| batch.failed).unwrap_or_else(|| {
+            self.state
+                .queue
+                .iter()
+                .filter(|item| matches!(item.status, app::batch::QueueStatus::Failed(_)))
+                .count()
+        });
+        let fraction = ((done as f32 + tile_fraction) / total as f32).clamp(0.01, 1.0);
+        let cancelled_run = batch.as_ref().is_some_and(|batch| batch.cancelled);
+        let elapsed = batch
+            .as_ref()
+            .map(|batch| batch.started.elapsed().as_secs_f32())
+            .unwrap_or(0.0);
+        let stage = match batch.as_ref() {
+            Some(batch) if batch.model_loading => t.loading_model,
+            Some(batch) => match batch.stage {
+                Stage::Decode => t.reading_image,
+                Stage::Resize => t.resizing,
+                Stage::Upscale => t.upscaling,
+                Stage::Write => t.writing,
+            },
+            None => t.ready,
+        };
+        let device = batch.as_ref().and_then(|batch| batch.device.clone());
+        let pending = self
+            .state
+            .queue
+            .iter()
+            .filter(|item| !matches!(item.status, app::batch::QueueStatus::Done { .. }))
+            .count();
+        let has_failed = failed > 0;
+        let status: AnyElement = if running {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .text_sm()
+                        .child(div().font_weight(FontWeight::MEDIUM).child(stage))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme::MUTED))
+                                .child(format!("{}/{} · {:.1} s", done, total, elapsed)),
+                        )
+                        .when_some(current_name.clone(), |this, name| {
+                            this.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme::MUTED))
+                                    .truncate()
+                                    .child(name),
+                            )
+                        })
+                        .child(div().flex_1())
+                        .when_some(device.clone(), |this, device| {
+                            this.child(div().text_xs().text_color(rgb(theme::MUTED)).child(device))
+                        }),
+                )
+                .child(
+                    div()
+                        .h(px(4.))
+                        .w_full()
+                        .rounded_full()
+                        .bg(rgb(theme::FIELD))
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(fraction))
+                                .rounded_full()
+                                .bg(rgb(theme::PRIMARY)),
+                        ),
+                )
+                .into_any_element()
+        } else if cancelled_run {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .text_sm()
+                .text_color(rgb(theme::WARNING))
+                .child(t.cancelled)
+                .child(format!("{done}/{total} · {} {}", pending, t.pending))
+                .into_any_element()
+        } else if let Some(text) = failure_text {
+            div()
+                .text_sm()
+                .text_color(rgb(theme::DANGER))
+                .child(text)
+                .into_any_element()
+        } else if batch.is_none() {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .text_sm()
+                .text_color(rgb(theme::MUTED))
+                .child(if self.state.queue.is_empty() {
+                    t.queue_empty.to_string()
+                } else {
+                    format!("{} {} · {}", self.state.queue.len(), t.files, t.ready)
+                })
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .text_sm()
+                .child(
+                    div()
+                        .text_color(rgb(theme::SUCCESS))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(t.done),
+                )
+                .child(format!("{}/{} · {} {}", done, total, failed, t.failed))
+                .child(div().flex_1())
+                .child(div().text_xs().text_color(rgb(theme::MUTED)).child(format!(
+                    "{} {}",
+                    self.state.queue.len(),
+                    t.files
+                )))
+                .into_any_element()
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .px(px(12.))
+            .py(px(10.))
+            .border_t_1()
+            .border_color(rgb(theme::BORDER))
+            .child(status)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().flex_1())
+                    .when(running, |this| {
+                        let label = if self.state.batch.as_ref().is_some_and(|batch| {
+                            batch.cancel.load(std::sync::atomic::Ordering::Relaxed)
+                        }) {
+                            t.cancelling
+                        } else {
+                            t.cancel
+                        };
+                        this.child(
+                            button(label, false, true)
+                                .id("batch-cancel")
+                                .hover(|style| style.border_color(rgb(theme::DANGER)))
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.cancel_run(cx);
+                                })),
+                        )
+                    })
+                    .when(!running && has_failed, |this| {
+                        this.child(
+                            button(t.retry_failed, false, true)
+                                .id("batch-retry")
+                                .hover(|style| style.border_color(rgb(theme::PRIMARY)))
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.retry_failed(cx);
+                                })),
+                        )
+                    })
+                    .when(!running, |this| {
+                        this.child(
+                            button(t.run_batch, true, pending > 0 && self.can_run())
+                                .id("batch-run")
+                                .hover(|style| style.opacity(0.9))
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.start_batch_run(None, cx);
                                 })),
                         )
                     }),
@@ -1326,10 +2164,14 @@ impl Workspace {
     fn inspector_pane(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.strings();
         let node_tab = self.inspector_tab == InspectorTab::Node;
+        let settings_tab = self.inspector_tab == InspectorTab::Settings;
+        let queue_tab = self.inspector_tab == InspectorTab::Queue;
         let content: AnyElement = if node_tab {
             self.node_inspector(cx)
-        } else {
+        } else if settings_tab {
             self.settings_inspector(cx)
+        } else {
+            self.queue_inspector(cx)
         };
         div()
             .flex()
@@ -1360,7 +2202,7 @@ impl Workspace {
                             })),
                     )
                     .child(
-                        self.segment(t.tab_settings, !node_tab)
+                        self.segment(t.tab_settings, settings_tab)
                             .id("inspector-settings")
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -1368,13 +2210,21 @@ impl Workspace {
                                 cx.notify();
                             })),
                     )
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(theme::MUTED))
-                            .child(t.pane_inspector),
-                    ),
+                    .when(
+                        self.state.is_folder_source() || !self.state.queue.is_empty(),
+                        |this| {
+                            this.child(
+                                self.segment(t.queue, queue_tab)
+                                    .id("inspector-queue")
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.inspector_tab = InspectorTab::Queue;
+                                        cx.notify();
+                                    })),
+                            )
+                        },
+                    )
+                    .child(div().flex_1()),
             )
             .child(
                 div()
@@ -1384,6 +2234,8 @@ impl Workspace {
                     .gap(px(10.))
                     .p(px(12.))
                     .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
                     .min_h(px(0.))
                     .overflow_y_scroll()
                     .child(content),
@@ -1499,10 +2351,42 @@ impl Workspace {
                 ),
         );
 
+        if self.state.preset_dirty() {
+            body = body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::WARNING))
+                            .child(t.unsaved_changes),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        button(t.save_preset, false, true)
+                            .id("save-dirty-preset")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.save_preset(cx);
+                            })),
+                    ),
+            );
+        }
+
         match node.options {
-            NodeOptions::Source { path } => {
+            NodeOptions::Source {
+                path,
+                folder,
+                recursive,
+                ..
+            } => {
                 body = body
-                    .child(self.field(t.source_file))
+                    .child(self.field(if folder {
+                        t.source_folder
+                    } else {
+                        t.source_file
+                    }))
                     .child(
                         div()
                             .px(px(8.))
@@ -1520,19 +2404,81 @@ impl Workspace {
                             ),
                     )
                     .child(
-                        button(t.choose_image, false, true)
-                            .id("choose-image")
-                            .hover(|style| style.border_color(rgb(theme::PRIMARY)))
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.pick_source(cx);
-                            })),
+                        div()
+                            .flex()
+                            .gap(px(6.))
+                            .child(
+                                button(t.choose_image, false, true)
+                                    .id("choose-image")
+                                    .hover(|style| style.border_color(rgb(theme::PRIMARY)))
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.pick_source(cx);
+                                    })),
+                            )
+                            .child(
+                                button(t.open_folder, false, true)
+                                    .id("choose-folder")
+                                    .hover(|style| style.border_color(rgb(theme::PRIMARY)))
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.pick_folder(cx);
+                                    })),
+                            ),
                     );
-                let size =
-                    self.state.source.as_ref().map(|image| {
+                let recursive_now = recursive;
+                if folder {
+                    body = body
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .id("recursive-toggle")
+                                        .cursor_pointer()
+                                        .w(px(28.))
+                                        .h(px(16.))
+                                        .rounded_full()
+                                        .p(px(2.))
+                                        .bg(if recursive {
+                                            rgb(theme::SUCCESS)
+                                        } else {
+                                            rgb(theme::BORDER)
+                                        })
+                                        .on_click(cx.listener(
+                                            move |this, _: &ClickEvent, _, cx| {
+                                                this.state.set_recursive(!recursive_now);
+                                                cx.notify();
+                                            },
+                                        ))
+                                        .child(
+                                            div()
+                                                .size(px(12.))
+                                                .rounded_full()
+                                                .bg(rgb(theme::BG))
+                                                .ml(if recursive { px(12.) } else { px(0.) }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(theme::MUTED))
+                                        .child(t.include_subfolders),
+                                ),
+                        )
+                        .child(div().text_xs().text_color(rgb(theme::MUTED)).child(format!(
+                            "{} {}",
+                            self.state.queue.len(),
+                            t.files
+                        )));
+                } else {
+                    let size = self.state.source.as_ref().map(|image| {
                         format!("{}: {}×{}", t.image_size, image.width(), image.height())
                     });
-                if let Some(size) = size {
-                    body = body.child(div().text_xs().text_color(rgb(theme::MUTED)).child(size));
+                    if let Some(size) = size {
+                        body =
+                            body.child(div().text_xs().text_color(rgb(theme::MUTED)).child(size));
+                    }
                 }
             }
             NodeOptions::Resize { percent } => {
@@ -1748,9 +2694,18 @@ impl Workspace {
                             .child(t.model_scale_hint),
                     );
             }
-            NodeOptions::Output { path, format } => {
+            NodeOptions::Output {
+                path,
+                format,
+                folder,
+                ..
+            } => {
                 body = body
-                    .child(self.field(t.output_file))
+                    .child(self.field(if folder {
+                        t.output_folder
+                    } else {
+                        t.output_file
+                    }))
                     .child(
                         div()
                             .px(px(8.))
@@ -1973,11 +2928,27 @@ impl Workspace {
                             })),
                     )
                     .child(
+                        button(t.save_preset, false, true)
+                            .id("save-preset")
+                            .hover(|style| style.border_color(rgb(theme::PRIMARY)))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.save_preset(cx);
+                            })),
+                    )
+                    .child(
                         button(t.check_plugin, false, true)
                             .id("check-plugin")
                             .hover(|style| style.border_color(rgb(theme::PRIMARY)))
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.check_plugin(cx);
+                            })),
+                    )
+                    .child(
+                        button(t.apply_plugin, false, true)
+                            .id("apply-plugin")
+                            .hover(|style| style.border_color(rgb(theme::PRIMARY)))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.apply_plugin(cx);
                             })),
                     ),
             )
@@ -2012,6 +2983,173 @@ impl Workspace {
             .into_any_element()
     }
 
+    fn queue_inspector(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.strings();
+        if self.state.queue.is_empty() {
+            return div()
+                .text_sm()
+                .text_color(rgb(theme::MUTED))
+                .child(t.queue_empty)
+                .into_any_element();
+        }
+        let rows: Vec<AnyElement> = self
+            .state
+            .queue
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                let selected = self.queue_selected == Some(index);
+                let status: (String, u32) = match &item.status {
+                    app::batch::QueueStatus::Pending => (t.pending.to_string(), theme::MUTED),
+                    app::batch::QueueStatus::Running => {
+                        let progress = self.state.batch.as_ref().map_or(String::new(), |batch| {
+                            if batch.tiles_total > 0 {
+                                format!(" · {}/{}", batch.tiles_done, batch.tiles_total)
+                            } else {
+                                String::new()
+                            }
+                        });
+                        (format!("{}{progress}", t.running), theme::PRIMARY)
+                    }
+                    app::batch::QueueStatus::Done {
+                        width,
+                        height,
+                        elapsed_ms,
+                    } => (
+                        format!("{width}×{height} · {elapsed_ms} ms"),
+                        theme::SUCCESS,
+                    ),
+                    app::batch::QueueStatus::Failed(_) => (t.failed.to_string(), theme::DANGER),
+                    app::batch::QueueStatus::Cancelled => (t.cancelled.to_string(), theme::WARNING),
+                };
+                let detail = match &item.status {
+                    app::batch::QueueStatus::Failed(detail) => Some(detail.clone()),
+                    _ => None,
+                };
+                let input = item.input.clone();
+                let name = item
+                    .relative
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| item.input.to_string_lossy().into_owned());
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded_md()
+                    .bg(if selected {
+                        rgb(theme::SURFACE_RAISED)
+                    } else {
+                        rgb(theme::SURFACE)
+                    })
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::SURFACE_STRONG)))
+                    .id(("queue-row", index))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.queue_selected = Some(index);
+                        this.load_queue_preview(input.clone(), cx);
+                        this.preview_tab = PreviewTab::Source;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_xs()
+                                    .child(name),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(status.1))
+                                    .truncate()
+                                    .child(status.0),
+                            ),
+                    )
+                    .when(
+                        matches!(item.status, app::batch::QueueStatus::Running),
+                        |this| {
+                            let fraction = self.state.batch.as_ref().map_or(0.01, |batch| {
+                                if batch.tiles_total > 0 {
+                                    (batch.tiles_done as f32 / batch.tiles_total as f32)
+                                        .clamp(0.01, 1.0)
+                                } else {
+                                    0.01
+                                }
+                            });
+                            this.child(
+                                div()
+                                    .h(px(3.))
+                                    .w_full()
+                                    .rounded_full()
+                                    .bg(rgb(theme::FIELD))
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(relative(fraction))
+                                            .rounded_full()
+                                            .bg(rgb(theme::PRIMARY)),
+                                    ),
+                            )
+                        },
+                    )
+                    .when_some(detail, |this, detail| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme::MUTED))
+                                .truncate()
+                                .child(detail),
+                        )
+                    })
+                    .into_any_element()
+            })
+            .collect();
+        let done = self
+            .state
+            .queue
+            .iter()
+            .filter(|item| matches!(item.status, app::batch::QueueStatus::Done { .. }))
+            .count();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_xs()
+                    .text_color(rgb(theme::MUTED))
+                    .child(format!(
+                        "{} {} · {} {}",
+                        self.state.queue.len(),
+                        t.files,
+                        done,
+                        t.done
+                    )),
+            )
+            .child(
+                div()
+                    .id("queue-list")
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .overflow_y_scroll()
+                    .children(rows),
+            )
+            .into_any_element()
+    }
+
     fn status_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.strings();
         let failure = self.failure_text();
@@ -2042,6 +3180,16 @@ impl Workspace {
                 if let Some(model) = &report.unresolved_model {
                     text.push_str(&format!(" · {}: {model}", t.preset_unresolved_model));
                 }
+                if !report.unsupported.is_empty() {
+                    text.push_str(&format!(
+                        " · {} {}",
+                        t.preset_unsupported,
+                        report.unsupported.join(", ")
+                    ));
+                }
+                if report.truncated {
+                    text.push_str(&format!(" · {}", t.queue_truncated));
+                }
                 Some(text)
             }
             Some(Notice::PresetFailed(error)) => Some(i18n::preset_error_text(self.locale, error)),
@@ -2053,6 +3201,16 @@ impl Workspace {
                 i18n::host_text(self.locale, *host),
                 t.plugin_not_running
             )),
+            Some(Notice::PluginApplied(name)) => Some(format!("{} {name}", t.plugin_applied)),
+            Some(Notice::PluginCannotRun(host)) => Some(format!(
+                "{} {}",
+                t.plugin_needs,
+                i18n::host_text(self.locale, *host)
+            )),
+            Some(Notice::PluginHostMissing) => Some(t.plugin_host_missing.to_string()),
+            Some(Notice::PluginRunFailed(detail)) => {
+                Some(format!("{} {detail}", t.plugin_run_failed))
+            }
             Some(Notice::PluginFailed(error)) => Some(format!(
                 "{} {}",
                 t.plugin_manifest_error,
@@ -2061,6 +3219,13 @@ impl Workspace {
             Some(Notice::FileTooLarge(path)) => {
                 Some(format!("{} {}", t.file_too_large, path.to_string_lossy()))
             }
+            Some(Notice::QueueEmpty) => Some(t.queue_empty.to_string()),
+            Some(Notice::PresetSaved(path)) => {
+                Some(format!("{} {}", t.preset_saved, path.to_string_lossy()))
+            }
+            Some(Notice::QueueTruncated) => Some(t.queue_truncated.to_string()),
+            Some(Notice::DropOne) => Some(t.drop_one.to_string()),
+            Some(Notice::Busy) => Some(t.stop_first.to_string()),
             None => None,
         };
         let left = failure
@@ -2105,7 +3270,7 @@ impl Workspace {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
             .flex_col()
@@ -2114,13 +3279,28 @@ impl Render for Workspace {
             .text_color(rgb(theme::TEXT))
             .track_focus(&self.focus)
             .key_context("Workspace")
+            .id("workspace-root")
+            .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                let paths = paths.paths();
+                match paths {
+                    [path] if path.is_dir() => this.load_folder(path.clone(), cx),
+                    [path] if path.is_file() => this.load_source(path.clone(), cx, false),
+                    _ => {
+                        this.notice = Some(Notice::DropOne);
+                        cx.notify();
+                    }
+                }
+            }))
             .on_action(cx.listener(Self::open_image))
+            .on_action(cx.listener(Self::open_folder_action))
+            .on_action(cx.listener(Self::save_preset_action))
+            .on_action(cx.listener(Self::reset_preview_action))
             .on_action(cx.listener(Self::run_pipeline))
             .on_action(cx.listener(Self::cancel_action))
             .on_action(cx.listener(Self::save_action))
             .on_action(cx.listener(Self::select_previous))
             .on_action(cx.listener(Self::select_next))
-            .child(self.header())
+            .child(self.header(cx))
             .child(
                 div()
                     .flex()
@@ -2130,7 +3310,7 @@ impl Render for Workspace {
                     .p(px(8.))
                     .child(self.left_pane(cx))
                     .child(self.splitter(ResizePane::Left, cx))
-                    .child(self.preview_pane(cx))
+                    .child(self.preview_pane(window, cx))
                     .child(self.splitter(ResizePane::Right, cx))
                     .child(self.inspector_pane(cx)),
             )
@@ -2203,6 +3383,49 @@ fn render_image(image: &RgbImage) -> Arc<gpui::RenderImage> {
     Arc::new(gpui::RenderImage::new(vec![Frame::new(buffer)]))
 }
 
+fn absolute_path(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    #[cfg(windows)]
+    {
+        let text = absolute.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            if let Some(unc) = rest.strip_prefix("UNC\\") {
+                return PathBuf::from(format!(r"\\{unc}"));
+            }
+            return PathBuf::from(rest);
+        }
+    }
+    absolute
+}
+
+fn plugin_host_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("MANGASCALE_PLUGIN_HOST") {
+        let path = absolute_path(&PathBuf::from(path));
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf));
+    let cwd = std::env::current_dir().ok();
+    for root in exe_dir.into_iter().chain(cwd) {
+        for name in ["plugin-host", "compat-host"] {
+            let candidate = absolute_path(&root.join(name).join("run.mjs"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 #[cfg(windows)]
 fn pick_image_file(title: &str) -> Option<PathBuf> {
     rfd::FileDialog::new()
@@ -2213,6 +3436,16 @@ fn pick_image_file(title: &str) -> Option<PathBuf> {
 
 #[cfg(not(windows))]
 fn pick_image_file(_title: &str) -> Option<PathBuf> {
+    None
+}
+
+#[cfg(windows)]
+fn pick_folder_dialog(title: &str) -> Option<PathBuf> {
+    rfd::FileDialog::new().set_title(title).pick_folder()
+}
+
+#[cfg(not(windows))]
+fn pick_folder_dialog(_title: &str) -> Option<PathBuf> {
     None
 }
 
