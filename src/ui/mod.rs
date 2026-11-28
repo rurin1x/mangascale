@@ -36,7 +36,10 @@ actions!(
         SavePreset,
         ResetPreview,
         SelectPrevious,
-        SelectNext
+        SelectNext,
+        FocusNext,
+        FocusPrev,
+        ActivateFocus
     ]
 );
 
@@ -78,6 +81,10 @@ pub fn run() {
             KeyBinding::new("ctrl-s", SaveResult, Some("Workspace")),
             KeyBinding::new("up", SelectPrevious, Some("Workspace")),
             KeyBinding::new("down", SelectNext, Some("Workspace")),
+            KeyBinding::new("tab", FocusNext, None),
+            KeyBinding::new("shift-tab", FocusPrev, None),
+            KeyBinding::new("enter", ActivateFocus, None),
+            KeyBinding::new("space", ActivateFocus, None),
         ]);
         let workspace = cx.new(|cx| {
             Workspace::new(
@@ -151,6 +158,17 @@ struct Workspace {
     locale: Locale,
     system_languages: Vec<String>,
     focus: FocusHandle,
+    focus_open_image: FocusHandle,
+    focus_open_folder: FocusHandle,
+    focus_preview_source: FocusHandle,
+    focus_preview_result: FocusHandle,
+    focus_preview_compare: FocusHandle,
+    focus_inspector_node: FocusHandle,
+    focus_inspector_settings: FocusHandle,
+    focus_inspector_queue: FocusHandle,
+    focus_run: FocusHandle,
+    focus_cancel: FocusHandle,
+    focus_save: FocusHandle,
     source_preview: Option<Arc<gpui::RenderImage>>,
     result_preview: Option<Arc<gpui::RenderImage>>,
     preview_tab: PreviewTab,
@@ -203,6 +221,17 @@ impl Workspace {
             locale,
             system_languages,
             focus: cx.focus_handle(),
+            focus_open_image: cx.focus_handle().tab_index(1).tab_stop(true),
+            focus_open_folder: cx.focus_handle().tab_index(2).tab_stop(true),
+            focus_preview_source: cx.focus_handle().tab_index(3).tab_stop(true),
+            focus_preview_result: cx.focus_handle().tab_index(4).tab_stop(true),
+            focus_preview_compare: cx.focus_handle().tab_index(5).tab_stop(true),
+            focus_inspector_node: cx.focus_handle().tab_index(6).tab_stop(true),
+            focus_inspector_settings: cx.focus_handle().tab_index(7).tab_stop(true),
+            focus_inspector_queue: cx.focus_handle().tab_index(8).tab_stop(true),
+            focus_run: cx.focus_handle().tab_index(9).tab_stop(true),
+            focus_cancel: cx.focus_handle().tab_index(10).tab_stop(true),
+            focus_save: cx.focus_handle().tab_index(11).tab_stop(true),
             source_preview: None,
             result_preview: None,
             preview_tab: PreviewTab::Source,
@@ -1114,6 +1143,46 @@ impl Workspace {
         cx.notify();
     }
 
+    fn focus_next(&mut self, _: &FocusNext, window: &mut Window, _: &mut Context<Self>) {
+        window.focus_next();
+    }
+
+    fn focus_prev(&mut self, _: &FocusPrev, window: &mut Window, _: &mut Context<Self>) {
+        window.focus_prev();
+    }
+
+    fn activate_focused(&mut self, _: &ActivateFocus, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus_open_image.is_focused(window) {
+            self.pick_source(cx);
+        } else if self.focus_open_folder.is_focused(window) {
+            self.pick_folder(cx);
+        } else if self.focus_preview_source.is_focused(window) {
+            self.preview_tab = PreviewTab::Source;
+            cx.notify();
+        } else if self.focus_preview_result.is_focused(window) {
+            self.preview_tab = PreviewTab::Result;
+            cx.notify();
+        } else if self.focus_preview_compare.is_focused(window) {
+            self.preview_tab = PreviewTab::Compare;
+            cx.notify();
+        } else if self.focus_inspector_node.is_focused(window) {
+            self.inspector_tab = InspectorTab::Node;
+            cx.notify();
+        } else if self.focus_inspector_settings.is_focused(window) {
+            self.inspector_tab = InspectorTab::Settings;
+            cx.notify();
+        } else if self.focus_inspector_queue.is_focused(window) {
+            self.inspector_tab = InspectorTab::Queue;
+            cx.notify();
+        } else if self.focus_run.is_focused(window) {
+            self.start_run(cx);
+        } else if self.focus_cancel.is_focused(window) {
+            self.cancel_run(cx);
+        } else if self.focus_save.is_focused(window) {
+            self.save_result(cx);
+        }
+    }
+
     // --- pane resizing -------------------------------------------------
 
     fn begin_resize(&mut self, pane: ResizePane, x: f32) {
@@ -1176,6 +1245,8 @@ impl Workspace {
 
     fn header(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.strings();
+        let focus_open_image = self.focus_open_image.clone();
+        let focus_open_folder = self.focus_open_folder.clone();
         let device = self.state.settings.device;
         let device_label = match device {
             DeviceChoice::Auto => t.device_auto,
@@ -1207,6 +1278,8 @@ impl Workspace {
             .child(
                 button(t.choose_image, false, true)
                     .id("header-open-image")
+                    .track_focus(&focus_open_image)
+                    .focus(|style| style.border_color(rgb(theme::TEXT)))
                     .hover(|style| style.border_color(rgb(theme::BORDER_STRONG)))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.pick_source(cx);
@@ -1215,6 +1288,8 @@ impl Workspace {
             .child(
                 button(t.open_folder, false, true)
                     .id("header-open-folder")
+                    .track_focus(&focus_open_folder)
+                    .focus(|style| style.border_color(rgb(theme::TEXT)))
                     .hover(|style| style.border_color(rgb(theme::BORDER_STRONG)))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.pick_folder(cx);
@@ -1504,6 +1579,9 @@ impl Workspace {
 
     fn preview_pane(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.strings();
+        let focus_source = self.focus_preview_source.clone();
+        let focus_result = self.focus_preview_result.clone();
+        let focus_compare = self.focus_preview_compare.clone();
         let source_active = self.preview_tab == PreviewTab::Source;
         let compare = self.preview_tab == PreviewTab::Compare;
         let has_result = self.result_preview.is_some();
@@ -1704,6 +1782,8 @@ impl Workspace {
                     .child(
                         self.segment(t.preview_source, source_active)
                             .id("preview-source")
+                            .track_focus(&focus_source)
+                            .focus(|style| style.border_color(rgb(theme::TEXT)))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.preview_tab = PreviewTab::Source;
@@ -1720,6 +1800,8 @@ impl Workspace {
                     .child(
                         self.segment(t.preview_result, self.preview_tab == PreviewTab::Result)
                             .id("preview-result")
+                            .track_focus(&focus_result)
+                            .focus(|style| style.border_color(rgb(theme::TEXT)))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.preview_tab = PreviewTab::Result;
@@ -1730,6 +1812,8 @@ impl Workspace {
                         this.child(
                             self.segment(t.preview_compare, compare)
                                 .id("preview-compare")
+                                .track_focus(&focus_compare)
+                                .focus(|style| style.border_color(rgb(theme::TEXT)))
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.preview_tab = PreviewTab::Compare;
@@ -1814,6 +1898,9 @@ impl Workspace {
             .map(|issue| SharedString::from(i18n::issue_text(self.locale, issue)))
             .collect();
         let can_run = self.can_run();
+        let focus_run = self.focus_run.clone();
+        let focus_cancel = self.focus_cancel.clone();
+        let focus_save = self.focus_save.clone();
 
         let status: AnyElement = if let Some(running) = &running {
             let stage = if running.model_loading {
@@ -1962,6 +2049,8 @@ impl Workspace {
                         this.child(
                             button(t.save_result, false, true)
                                 .id("save-result")
+                                .track_focus(&focus_save)
+                                .focus(|style| style.border_color(rgb(theme::TEXT)))
                                 .hover(|style| style.border_color(rgb(theme::PRIMARY)))
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.save_result(cx);
@@ -1977,6 +2066,8 @@ impl Workspace {
                         this.child(
                             button(label, false, true)
                                 .id("cancel-run")
+                                .track_focus(&focus_cancel)
+                                .focus(|style| style.border_color(rgb(theme::TEXT)))
                                 .hover(|style| style.border_color(rgb(theme::DANGER)))
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.cancel_run(cx);
@@ -1987,6 +2078,8 @@ impl Workspace {
                         this.child(
                             button(t.run, true, can_run)
                                 .id("run-pipeline")
+                                .track_focus(&focus_run)
+                                .focus(|style| style.border_color(rgb(theme::TEXT)))
                                 .hover(|style| style.opacity(0.9))
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.start_run(cx);
@@ -2003,6 +2096,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let t = self.strings();
+        let focus_run = self.focus_run.clone();
+        let focus_cancel = self.focus_cancel.clone();
         let running = self.state.batch_job.is_some();
         let failure_text = self.failure_text();
         let current_name = batch
@@ -2186,6 +2281,8 @@ impl Workspace {
                         this.child(
                             button(label, false, true)
                                 .id("batch-cancel")
+                                .track_focus(&focus_cancel)
+                                .focus(|style| style.border_color(rgb(theme::TEXT)))
                                 .hover(|style| style.border_color(rgb(theme::DANGER)))
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.cancel_run(cx);
@@ -2206,6 +2303,8 @@ impl Workspace {
                         this.child(
                             button(t.run_batch, true, pending > 0 && self.can_run())
                                 .id("batch-run")
+                                .track_focus(&focus_run)
+                                .focus(|style| style.border_color(rgb(theme::TEXT)))
                                 .hover(|style| style.opacity(0.9))
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.start_batch_run(None, cx);
@@ -2249,6 +2348,9 @@ impl Workspace {
 
     fn inspector_pane(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.strings();
+        let focus_node = self.focus_inspector_node.clone();
+        let focus_settings = self.focus_inspector_settings.clone();
+        let focus_queue = self.focus_inspector_queue.clone();
         let node_tab = self.inspector_tab == InspectorTab::Node;
         let settings_tab = self.inspector_tab == InspectorTab::Settings;
         let queue_tab = self.inspector_tab == InspectorTab::Queue;
@@ -2281,6 +2383,8 @@ impl Workspace {
                     .child(
                         self.segment(t.tab_node, node_tab)
                             .id("inspector-node")
+                            .track_focus(&focus_node)
+                            .focus(|style| style.border_color(rgb(theme::TEXT)))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.inspector_tab = InspectorTab::Node;
@@ -2290,6 +2394,8 @@ impl Workspace {
                     .child(
                         self.segment(t.tab_settings, settings_tab)
                             .id("inspector-settings")
+                            .track_focus(&focus_settings)
+                            .focus(|style| style.border_color(rgb(theme::TEXT)))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.inspector_tab = InspectorTab::Settings;
@@ -2302,6 +2408,8 @@ impl Workspace {
                             this.child(
                                 self.segment(t.queue, queue_tab)
                                     .id("inspector-queue")
+                                    .track_focus(&focus_queue)
+                                    .focus(|style| style.border_color(rgb(theme::TEXT)))
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.inspector_tab = InspectorTab::Queue;
@@ -3352,6 +3460,9 @@ impl Workspace {
             )
             .on_action(cx.listener(Self::select_previous))
             .on_action(cx.listener(Self::select_next))
+            .on_action(cx.listener(Self::focus_next))
+            .on_action(cx.listener(Self::focus_prev))
+            .on_action(cx.listener(Self::activate_focused))
     }
 }
 
@@ -3386,6 +3497,9 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::save_action))
             .on_action(cx.listener(Self::select_previous))
             .on_action(cx.listener(Self::select_next))
+            .on_action(cx.listener(Self::focus_next))
+            .on_action(cx.listener(Self::focus_prev))
+            .on_action(cx.listener(Self::activate_focused))
             .child(self.header(cx))
             .child(
                 div()
