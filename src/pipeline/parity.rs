@@ -1147,31 +1147,12 @@ pub fn run(
         match &item.node {
             EditorNode::Reader { .. } => {}
             EditorNode::Upscale {
-                model,
                 tiler,
                 exact_tiler_size,
-                dtype,
                 ..
             } => {
-                if dtype != "F32" {
-                    return Err(RunError::Invalid(vec![super::Issue::UnsupportedOption {
-                        node: item.id,
-                        field: "dtype",
-                        value: dtype.clone(),
-                    }]));
-                }
-                // The local DAT ONNX export keeps 64x64 window constants even
-                // though its input axes are dynamic. Fail clearly instead of
-                // letting ONNX Runtime throw a reshape error.
-                if matches!(model, ModelRef::Named(name) if name.contains("IllustrationJaNai_V3detail_DAT2"))
-                    && (frame.width > 64 || frame.height > 64)
-                {
-                    return Err(RunError::Invalid(vec![super::Issue::UnsupportedOption {
-                        node: item.id,
-                        field: "model",
-                        value: "DAT export supports only 64x64 input".to_string(),
-                    }]));
-                }
+                // Precision is selected when the backend is opened. The
+                // ONNX backend rejects non-FP32 before it can run.
                 progress(super::Progress::Stage(super::Stage::Upscale));
                 let target_scale = match &item.node {
                     EditorNode::Upscale { target_scale, .. } => *target_scale,

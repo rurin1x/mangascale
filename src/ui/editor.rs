@@ -6,9 +6,9 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::prelude::*;
@@ -26,6 +26,7 @@ use super::theme;
 use crate::app::plugins::{self as plugin_store, InstalledPlugin, PluginStore};
 use crate::app::presets::{self as preset_store, PresetStore};
 use crate::app::settings::{self, LanguageChoice, Settings};
+use crate::app::{downloads, runtimes, updates};
 use crate::compat;
 use crate::inference::{self, DeviceChoice, EngineChoice};
 use crate::pipeline::parity::{self, EditorNode, EditorPipelineNode, ModelRef, StockPreset};
@@ -45,6 +46,8 @@ actions!(
         ShowPresets,
         ShowRun,
         ShowSettings,
+        ShowDownloads,
+        ShowUpdates,
         ShowPlugins,
         ToggleSelected,
         SelectPrevious,
@@ -172,6 +175,8 @@ pub fn run() {
                 gpui::KeyBinding::new("ctrl-3", ShowPresets, Some("Editor")),
                 gpui::KeyBinding::new("ctrl-4", ShowRun, Some("Editor")),
                 gpui::KeyBinding::new("ctrl-5", ShowSettings, Some("Editor")),
+                gpui::KeyBinding::new("ctrl-7", ShowDownloads, Some("Editor")),
+                gpui::KeyBinding::new("ctrl-8", ShowUpdates, Some("Editor")),
                 gpui::KeyBinding::new("ctrl-6", ShowPlugins, Some("Editor")),
                 gpui::KeyBinding::new("ctrl-e", ToggleSelected, Some("Editor")),
                 gpui::KeyBinding::new("ctrl-shift-e", ToggleAll, Some("Editor")),
@@ -223,6 +228,8 @@ enum PanelTab {
     Presets,
     Run,
     Settings,
+    Downloads,
+    Updates,
     Plugins,
 }
 
@@ -361,6 +368,43 @@ struct ResultView {
     preview: Arc<gpui::RenderImage>,
 }
 
+#[derive(Clone)]
+enum AssetKind {
+    Runtime(runtimes::RuntimePackage),
+    RuntimeArchive(runtimes::RuntimePackage, PathBuf),
+    Model(runtimes::ModelPackage),
+    Update(updates::Release),
+}
+
+impl AssetKind {
+    fn label(&self) -> String {
+        match self {
+            Self::Runtime(package) | Self::RuntimeArchive(package, _) => {
+                package.display.to_string()
+            }
+            Self::Model(package) => package.display.to_string(),
+            Self::Update(release) => release.tag_name.clone(),
+        }
+    }
+}
+
+struct AssetProgress {
+    downloaded: u64,
+    total: Option<u64>,
+    result: Option<Result<String, String>>,
+}
+
+struct AssetJob {
+    kind: AssetKind,
+    label: String,
+    progress: Arc<Mutex<AssetProgress>>,
+    cancel: Arc<AtomicBool>,
+}
+
+struct UpdateCheck {
+    result: Arc<Mutex<Option<Result<updates::Release, String>>>>,
+}
+
 enum JobEvent {
     Device(String),
     Stage(Stage),
@@ -473,6 +517,7 @@ struct Workspace {
     panel_more: bool,
     preset_menu: bool,
     language_menu: bool,
+    device_menu: bool,
     running: Option<Running>,
     run_seq: u64,
     job: Option<Job>,
@@ -491,6 +536,15 @@ struct Workspace {
     plugin_catalog_open: bool,
     extracting: bool,
     unarchive_done: Option<PathBuf>,
+    asset_job: Option<AssetJob>,
+    asset_retry: Option<AssetKind>,
+    asset_error: Option<String>,
+    asset_poll: Option<Task<()>>,
+    update_check: Option<UpdateCheck>,
+    update_task: Option<Task<()>>,
+    update_release: Option<updates::Release>,
+    update_error: Option<String>,
+    update_staged: Option<String>,
     notice: Option<String>,
     settings_error: Option<String>,
     run_log: VecDeque<String>,
@@ -593,6 +647,7 @@ impl Workspace {
             panel_more: false,
             preset_menu: false,
             language_menu: false,
+            device_menu: false,
             running: None,
             run_seq: 0,
             job: None,
@@ -611,6 +666,15 @@ impl Workspace {
             plugin_catalog_open: false,
             extracting: false,
             unarchive_done: None,
+            asset_job: None,
+            asset_retry: None,
+            asset_error: None,
+            asset_poll: None,
+            update_check: None,
+            update_task: None,
+            update_release: None,
+            update_error: None,
+            update_staged: None,
             notice,
             run_log: VecDeque::new(),
             settings_error,
@@ -625,6 +689,7 @@ impl Workspace {
         }) {
             workspace.load_source_preview(&file);
         }
+        workspace.check_updates(cx);
         workspace
     }
 
@@ -798,6 +863,7 @@ impl Workspace {
                 || self.preset_menu
                 || self.panel_more
                 || self.language_menu
+                || self.device_menu
                 || self.open_choice.is_some();
             if had_overlay {
                 self.dismiss_overlays();
@@ -900,6 +966,7 @@ impl Workspace {
         self.preset_menu = false;
         self.panel_more = false;
         self.language_menu = false;
+        self.device_menu = false;
         self.open_choice = None;
         if matches!(
             self.editing,
@@ -1769,6 +1836,31 @@ impl Workspace {
                                 &format!("{}: {name}", strings.missing_model),
                             ),
                         );
+                    } else if let Some(resolved) =
+                        engine_model_path(model, &self.models_dir, *engine)
+                    {
+                        let onnx = resolved
+                            .extension()
+                            .and_then(|extension| extension.to_str())
+                            .is_some_and(|extension| extension.eq_ignore_ascii_case("onnx"));
+                        let torch = resolved
+                            .extension()
+                            .and_then(|extension| extension.to_str())
+                            .is_some_and(|extension| {
+                                extension.eq_ignore_ascii_case("pth")
+                                    || extension.eq_ignore_ascii_case("safetensors")
+                            });
+                        if !self.settings.beta_onnx
+                            && (onnx
+                                || matches!(engine, EngineChoice::OnnxCuda | EngineChoice::OnnxCpu))
+                        {
+                            push(Severity::Error, self.t().onnx_beta_hidden.to_string());
+                        } else if torch
+                            && matches!(engine, EngineChoice::Auto | EngineChoice::PyTorchCuda)
+                            && !runtimes::reference_available()
+                        {
+                            push(Severity::Error, self.t().runtime_required.to_string());
+                        }
                     }
                     if node.enabled
                         && let Some(first) = first_model
@@ -1779,7 +1871,9 @@ impl Workspace {
                     if node.enabled && first_model.is_none() {
                         first_model = Some(model);
                     }
-                    if dtype != "F32" {
+                    if dtype != "F32"
+                        && matches!(engine, EngineChoice::OnnxCuda | EngineChoice::OnnxCpu)
+                    {
                         push(
                             Severity::Error,
                             i18n::diag_field(self.locale, "dtype", strings.unsupported_precision),
@@ -2143,7 +2237,10 @@ impl Workspace {
                         });
                     }
                 }
-                EditorNode::Upscale { dtype, .. } if dtype != "F32" => {
+                EditorNode::Upscale { dtype, engine, .. }
+                    if dtype != "F32"
+                        && matches!(engine, EngineChoice::OnnxCuda | EngineChoice::OnnxCpu) =>
+                {
                     return Some(format!(
                         "{}: {dtype}",
                         match self.locale {
@@ -2315,6 +2412,24 @@ impl Workspace {
             cx.notify();
             return;
         };
+        let dtype = nodes
+            .iter()
+            .filter(|node| node.enabled)
+            .find_map(|node| match &node.node {
+                EditorNode::Upscale { dtype, .. } => Some(dtype.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| "F32".to_string());
+        let tile = nodes
+            .iter()
+            .filter(|node| node.enabled)
+            .find_map(|node| match &node.node {
+                EditorNode::Upscale {
+                    exact_tiler_size, ..
+                } => Some(*exact_tiler_size),
+                _ => None,
+            })
+            .unwrap_or(896);
         let recursive = nodes
             .iter()
             .filter(|node| node.enabled)
@@ -2414,6 +2529,28 @@ impl Workspace {
                 return;
             }
         };
+        if !self.settings.beta_onnx
+            && matches!(engine, EngineChoice::OnnxCuda | EngineChoice::OnnxCpu)
+        {
+            self.notice = Some(self.t().onnx_beta_hidden.to_string());
+            cx.notify();
+            return;
+        }
+        let torch_model = model_path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                extension.eq_ignore_ascii_case("pth")
+                    || extension.eq_ignore_ascii_case("safetensors")
+            });
+        if torch_model
+            && matches!(engine, EngineChoice::Auto | EngineChoice::PyTorchCuda)
+            && !runtimes::reference_available()
+        {
+            self.notice = Some(self.t().runtime_required.to_string());
+            cx.notify();
+            return;
+        }
         let mode = nodes
             .iter()
             .filter(|node| node.enabled)
@@ -2441,6 +2578,8 @@ impl Workspace {
                     model_path,
                     device,
                     engine,
+                    dtype,
+                    tile,
                     locale,
                     worker_cancel,
                 )
@@ -2479,6 +2618,7 @@ impl Workspace {
             || self.preset_menu
             || self.panel_more
             || self.language_menu
+            || self.device_menu
             || self.open_choice.is_some();
         if self.editing.is_some() || overlay {
             self.editing = None;
@@ -3173,6 +3313,8 @@ impl Workspace {
             (PanelTab::Presets, t.tab_presets),
             (PanelTab::Run, t.tab_run),
             (PanelTab::Settings, t.tab_settings),
+            (PanelTab::Downloads, t.tab_downloads),
+            (PanelTab::Updates, t.tab_updates),
             (PanelTab::Plugins, t.tab_plugins),
         ];
         let active_index = definitions
@@ -3333,6 +3475,8 @@ impl Workspace {
             PanelTab::Presets => self.presets_panel(cx),
             PanelTab::Run => self.run_panel(cx),
             PanelTab::Settings => self.settings_panel(cx),
+            PanelTab::Downloads => self.downloads_panel(cx),
+            PanelTab::Updates => self.updates_panel(cx),
             PanelTab::Plugins => self.plugins_panel(cx),
         };
         div()
@@ -4031,6 +4175,18 @@ impl Workspace {
                         cx,
                         move |this, cx| this.choose_model(id, cx),
                     )),
+                }
+                if let ModelRef::Named(name) = model
+                    && let Some(package) = runtimes::model_package(name)
+                    && runtimes::installed_model(&package).is_none()
+                {
+                    rows.push(self.asset_button(
+                        t.install_model,
+                        false,
+                        self.asset_job.is_none(),
+                        cx,
+                        move |this, cx| this.start_asset(AssetKind::Model(package.clone()), cx),
+                    ));
                 }
                 rows.push(self.choice_row(
                     match self.locale {
@@ -5291,22 +5447,35 @@ impl Workspace {
     fn choice_options(&self, field: ChoiceField) -> Vec<String> {
         let values: Vec<&str> = match field {
             ChoiceField::Model => {
+                let beta = self.settings.beta_onnx;
                 let mut names: Vec<_> = stock_model_names()
                     .into_iter()
-                    .chain(
-                        self.models
-                            .iter()
-                            .filter_map(|path| path.file_stem()?.to_str()),
-                    )
+                    .filter(|name| beta || runtimes::model_package(name).is_some())
+                    .chain(self.models.iter().filter_map(|path| {
+                        let extension = path.extension().and_then(|value| value.to_str());
+                        let onnx =
+                            extension.is_some_and(|value| value.eq_ignore_ascii_case("onnx"));
+                        (beta || !onnx)
+                            .then(|| path.file_stem()?.to_str())
+                            .flatten()
+                    }))
                     .collect();
                 names.sort_unstable();
                 names.dedup();
                 names
             }
-            ChoiceField::Engine => ENGINES
-                .iter()
-                .map(|engine| engine_label(*engine, self.locale))
-                .collect(),
+            ChoiceField::Engine => {
+                let onnx_ready =
+                    self.settings.beta_onnx && runtimes::active_onnx_runtime().is_some();
+                ENGINES
+                    .iter()
+                    .filter(|engine| {
+                        onnx_ready
+                            || !matches!(engine, EngineChoice::OnnxCuda | EngineChoice::OnnxCpu)
+                    })
+                    .map(|engine| engine_label(*engine, self.locale))
+                    .collect()
+            }
             ChoiceField::ReaderMode => vec!["rgb", "gray", "dynamic"],
             ChoiceField::Dtype => vec!["F32", "F16", "BF16"],
             ChoiceField::Tiler => vec!["exact", "no_tiling"],
@@ -7250,6 +7419,46 @@ impl Workspace {
             LanguageChoice::English => t.language_english,
             LanguageChoice::Russian => t.language_russian,
         };
+        let runtime_label = runtimes::active_pytorch_runtime()
+            .map(|runtime| format!("PyTorch {}", runtime.manifest.version))
+            .unwrap_or_else(|| t.not_installed.to_string());
+        let beta = self.settings.beta_onnx;
+        let beta_switch = self.switch_control(
+            beta,
+            SharedString::from("settings-beta-onnx"),
+            cx,
+            |this, cx| this.set_beta_onnx(!this.settings.beta_onnx, cx),
+        );
+        let device_label = match self.settings.device {
+            DeviceChoice::Auto => t.device_auto,
+            DeviceChoice::Nvidia => t.device_nvidia,
+            DeviceChoice::Cpu => t.device_cpu,
+        };
+        let mut device_items = Vec::new();
+        for (choice, text) in [
+            (DeviceChoice::Auto, t.device_auto),
+            (DeviceChoice::Nvidia, t.device_nvidia),
+            (DeviceChoice::Cpu, t.device_cpu),
+        ] {
+            let active = self.settings.device == choice;
+            device_items.push(
+                div()
+                    .id(SharedString::from(format!("device-{choice:?}")))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .text_sm()
+                    .text_color(rgb(if active { theme::PRIMARY } else { theme::TEXT }))
+                    .hover(|style| style.bg(rgb(theme::SURFACE_STRONG)))
+                    .child(text)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.device_menu = false;
+                        this.set_device(choice, cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
         let mut items = Vec::new();
         for (choice, text) in [
             (LanguageChoice::System, t.language_system),
@@ -7325,7 +7534,682 @@ impl Workspace {
                         .children(items),
                 )
             })
+            .child(div().h(px(8.)))
+            .child(self.field_label(t.device))
+            .child(
+                div()
+                    .id("device-select")
+                    .h(px(32.))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .py(px(5.))
+                    .px(px(10.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(if self.device_menu {
+                        theme::PRIMARY
+                    } else {
+                        theme::BORDER
+                    }))
+                    .bg(rgb(theme::FIELD))
+                    .text_sm()
+                    .cursor_pointer()
+                    .child(device_label)
+                    .child(
+                        div()
+                            .text_color(rgb(theme::MUTED))
+                            .child(icon(Icon::ChevronDown, 12.)),
+                    )
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.device_menu = !this.device_menu;
+                        this.language_menu = false;
+                        cx.notify();
+                    })),
+            )
+            .when(self.device_menu, |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .p(px(4.))
+                        .rounded(px(12.))
+                        .border_1()
+                        .border_color(rgb(theme::BORDER))
+                        .bg(rgb(theme::SURFACE_STRONG))
+                        .children(device_items),
+                )
+            })
+            .child(div().h(px(8.)))
+            .child(self.field_label(t.runtime))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(theme::TEXT))
+                    .child(runtime_label),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::MUTED))
+                    .child(t.downloads_intro),
+            )
+            .child(div().h(px(8.)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(self.field_label(t.beta_onnx))
+                    .child(beta_switch),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::MUTED))
+                    .child(t.beta_onnx_hint),
+            )
             .into_any_element()
+    }
+
+    fn set_beta_onnx(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.settings.beta_onnx = value;
+        self.save_settings();
+        self.models = inference::scan_models(&self.models_dir);
+        self.notice = None;
+        cx.notify();
+    }
+
+    fn set_device(&mut self, device: DeviceChoice, cx: &mut Context<Self>) {
+        self.settings.device = device;
+        self.save_settings();
+        self.notice = None;
+        cx.notify();
+    }
+
+    fn downloads_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.t();
+        let mut runtimes_rows = Vec::new();
+        for package in runtimes::runtime_packages() {
+            if package.beta && !self.settings.beta_onnx {
+                continue;
+            }
+            let installed = runtimes::installed_runtime(package.id).is_some();
+            let busy = self.asset_job.is_some();
+            let action = if installed {
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::SUCCESS))
+                    .child(t.installed)
+                    .into_any_element()
+            } else {
+                self.asset_button(t.install, true, !busy, cx, {
+                    let package = package.clone();
+                    move |this, cx| this.start_asset(AssetKind::Runtime(package.clone()), cx)
+                })
+            };
+            runtimes_rows.push(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .p(px(10.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER))
+                    .bg(rgb(theme::SUNKEN))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(package.display),
+                            )
+                            .child(action),
+                    )
+                    .child(div().text_xs().text_color(rgb(theme::MUTED)).child(format!(
+                        "{} · {} · {} MB download · {} MB installed · {} · {}",
+                        package.version,
+                        package.platform,
+                        package.size / 1_000_000,
+                        package.installed_size / 1_000_000,
+                        package.accelerator,
+                        package.license
+                    )))
+                    .into_any_element(),
+            );
+        }
+        let mut model_rows = Vec::new();
+        for package in runtimes::model_packages() {
+            if package.beta && !self.settings.beta_onnx {
+                continue;
+            }
+            let installed = runtimes::installed_model(&package).is_some();
+            let busy = self.asset_job.is_some();
+            let action = if installed {
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::SUCCESS))
+                    .child(t.installed)
+                    .into_any_element()
+            } else {
+                self.asset_button(t.install, false, !busy, cx, {
+                    let package = package.clone();
+                    move |this, cx| this.start_asset(AssetKind::Model(package.clone()), cx)
+                })
+            };
+            model_rows.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .p(px(8.))
+                    .rounded(px(8.))
+                    .bg(rgb(theme::SURFACE_STRONG))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(div().text_sm().child(package.display))
+                            .child(div().text_xs().text_color(rgb(theme::MUTED)).child(format!(
+                                "{} · {} MB · {}",
+                                package.source,
+                                package.size / 1_000_000,
+                                package.license
+                            )))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(rgb(theme::MUTED))
+                                    .child(package.origin),
+                            ),
+                    )
+                    .child(div().flex_shrink_0().child(action))
+                    .into_any_element(),
+            );
+        }
+        let job = self.asset_job.as_ref().map(|job| {
+            let progress = job
+                .progress
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let fraction = progress
+                .total
+                .filter(|total| *total > 0)
+                .map(|total| (progress.downloaded as f32 / total as f32).clamp(0.0, 1.0))
+                .unwrap_or(0.0);
+            let detail = match progress.total {
+                Some(total) if total > 0 => format!(
+                    "{} / {} MB",
+                    progress.downloaded / 1_000_000,
+                    total / 1_000_000
+                ),
+                _ => format!("{} MB", progress.downloaded / 1_000_000),
+            };
+            (job.label.clone(), fraction, detail, Arc::clone(&job.cancel))
+        });
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::MUTED))
+                    .child(t.downloads_intro),
+            )
+            .child(self.field_label(t.runtimes_section))
+            .children(runtimes_rows)
+            .child(self.asset_button(
+                t.import_runtime,
+                false,
+                self.asset_job.is_none(),
+                cx,
+                |this, cx| this.import_runtime_file(cx),
+            ))
+            .child(self.field_label(t.models_section))
+            .child(self.asset_button(
+                t.import_model,
+                false,
+                self.asset_job.is_none(),
+                cx,
+                |this, cx| this.import_model_file(cx),
+            ))
+            .child(
+                self.asset_button(t.open_models_folder, false, true, cx, |this, cx| {
+                    this.open_models_folder(cx)
+                }),
+            )
+            .children(model_rows);
+        if let Some((label, fraction, detail, cancel)) = job {
+            let cancel_click = Arc::clone(&cancel);
+            body = body
+                .child(div().h(px(6.)))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_sm().child(label))
+                        .child(div().text_xs().text_color(rgb(theme::MUTED)).child(detail)),
+                )
+                .child(
+                    div()
+                        .h(px(6.))
+                        .w_full()
+                        .rounded_full()
+                        .bg(rgb(theme::SUNKEN))
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(fraction))
+                                .rounded_full()
+                                .bg(rgb(theme::PRIMARY)),
+                        ),
+                )
+                .child(
+                    self.asset_button(t.cancel_download, false, true, cx, move |this, cx| {
+                        cancel_click.store(true, Ordering::Relaxed);
+                        this.notice = Some(this.t().download_cancelled.to_string());
+                        cx.notify();
+                    }),
+                );
+        }
+        if let Some(error) = self.asset_error.clone() {
+            body = body
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(theme::DANGER))
+                        .child(format!("{} {error}", t.download_failed)),
+                )
+                .when_some(self.asset_retry.clone(), |this, kind| {
+                    this.child(self.asset_button(
+                        t.retry,
+                        true,
+                        self.asset_job.is_none(),
+                        cx,
+                        move |this, cx| this.start_asset(kind.clone(), cx),
+                    ))
+                });
+        }
+        body.into_any_element()
+    }
+
+    fn updates_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.t();
+        let checking = self.update_check.is_some();
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(div().text_xs().text_color(rgb(theme::MUTED)).child(format!(
+                "{} {}",
+                t.update_current,
+                updates::current_version()
+            )))
+            .child(
+                self.asset_button(t.check_updates, true, !checking, cx, |this, cx| {
+                    this.check_updates(cx)
+                }),
+            );
+        if checking {
+            body = body.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::MUTED))
+                    .child(t.checking_updates),
+            );
+        }
+        if let Some(error) = self.update_error.clone() {
+            body = body.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::DANGER))
+                    .child(format!("{} {error}", t.update_failed)),
+            );
+        }
+        if let Some(release) = self.update_release.clone() {
+            if updates::is_newer(&release.tag_name, updates::current_version()) {
+                let asset = updates::latest_update(&release);
+                let size = asset
+                    .map(|asset| format!(" · {} MB", asset.size / 1_000_000))
+                    .unwrap_or_default();
+                body = body
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("{} {}{size}", t.update_available, release.tag_name)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::MUTED))
+                            .child(updates::read_release_notes(&release).to_string()),
+                    );
+                if self.update_staged.as_deref().is_some_and(|staged| {
+                    staged.trim_start_matches('v') == release.tag_name.trim_start_matches('v')
+                }) {
+                    body = body.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::SUCCESS))
+                            .child(t.restart_to_apply),
+                    );
+                } else {
+                    body = body.child(self.asset_button(
+                        t.download_install,
+                        true,
+                        self.asset_job.is_none(),
+                        cx,
+                        move |this, cx| this.start_asset(AssetKind::Update(release.clone()), cx),
+                    ));
+                }
+            } else {
+                body = body.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(theme::SUCCESS))
+                        .child(t.update_uptodate),
+                );
+            }
+        }
+        if let Some(job) = self.asset_job.as_ref()
+            && matches!(job.kind, AssetKind::Update(_))
+        {
+            let progress = job
+                .progress
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let fraction = progress
+                .total
+                .filter(|total| *total > 0)
+                .map(|total| (progress.downloaded as f32 / total as f32).clamp(0.0, 1.0))
+                .unwrap_or(0.0);
+            body = body
+                .child(
+                    div()
+                        .text_sm()
+                        .child(format!("{} {}", t.installing, job.label)),
+                )
+                .child(
+                    div()
+                        .h(px(6.))
+                        .w_full()
+                        .rounded_full()
+                        .bg(rgb(theme::SUNKEN))
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(fraction))
+                                .rounded_full()
+                                .bg(rgb(theme::PRIMARY)),
+                        ),
+                );
+        }
+        body.into_any_element()
+    }
+
+    fn asset_button(
+        &self,
+        label: &'static str,
+        primary: bool,
+        enabled: bool,
+        cx: &mut Context<Self>,
+        action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
+        self.text_button(label, primary, enabled, cx, action)
+    }
+
+    fn import_runtime_file(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = super::pick_runtime_archive(self.t().import_runtime) else {
+            return;
+        };
+        let Some(package) = runtimes::runtime_packages()
+            .into_iter()
+            .find(|package| package.backend == runtimes::RuntimeBackend::Pytorch)
+        else {
+            return;
+        };
+        self.start_asset(AssetKind::RuntimeArchive(package, path), cx);
+    }
+
+    fn import_model_file(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = super::pick_model_file(self.t().pick_model) else {
+            return;
+        };
+        match downloads::install_model_file(&path, None) {
+            Ok(installed) => {
+                self.notice = Some(format!("{}: {}", self.t().installed, installed.display()));
+                self.models = inference::scan_models(&self.models_dir);
+            }
+            Err(error) => self.notice = Some(error),
+        }
+        cx.notify();
+    }
+
+    fn open_models_folder(&mut self, cx: &mut Context<Self>) {
+        let directory = crate::app::models_dir();
+        if let Err(error) = std::fs::create_dir_all(&directory) {
+            self.notice = Some(error.to_string());
+            cx.notify();
+            return;
+        }
+        #[cfg(windows)]
+        let result = std::process::Command::new("explorer.exe")
+            .arg(&directory)
+            .spawn();
+        #[cfg(target_os = "macos")]
+        let result = std::process::Command::new("open").arg(&directory).spawn();
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let result = std::process::Command::new("xdg-open")
+            .arg(&directory)
+            .spawn();
+        if let Err(error) = result {
+            self.notice = Some(error.to_string());
+        }
+        cx.notify();
+    }
+
+    fn start_asset(&mut self, kind: AssetKind, cx: &mut Context<Self>) {
+        if self.asset_job.is_some() {
+            self.notice = Some(self.t().stop_first.to_string());
+            cx.notify();
+            return;
+        }
+        self.asset_error = None;
+        self.asset_retry = None;
+        let progress = Arc::new(Mutex::new(AssetProgress {
+            downloaded: 0,
+            total: None,
+            result: None,
+        }));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let job = AssetJob {
+            kind: kind.clone(),
+            label: kind.label(),
+            progress: Arc::clone(&progress),
+            cancel: Arc::clone(&cancel),
+        };
+        self.asset_job = Some(job);
+        std::thread::Builder::new()
+            .name("mangascale-asset".to_string())
+            .spawn(move || {
+                let update_progress = |downloaded: u64, total: Option<u64>| {
+                    if let Ok(mut state) = progress.lock() {
+                        state.downloaded = downloaded;
+                        state.total = total;
+                    }
+                };
+                let result = match &kind {
+                    AssetKind::Runtime(package) => {
+                        downloads::download_runtime(package, &cancel, |progress| {
+                            update_progress(progress.downloaded, progress.total)
+                        })
+                        .and_then(|archive| downloads::install_runtime_archive(&archive, package))
+                        .map(|path| path.display().to_string())
+                    }
+                    AssetKind::RuntimeArchive(package, archive) => {
+                        downloads::install_runtime_archive(archive, package)
+                            .map(|path| path.display().to_string())
+                    }
+                    AssetKind::Model(package) => {
+                        downloads::download_model(package, &cancel, |progress| {
+                            update_progress(progress.downloaded, progress.total)
+                        })
+                        .map(|path| path.display().to_string())
+                    }
+                    AssetKind::Update(release) => {
+                        updates::stage_update(release, &cancel, |progress| {
+                            update_progress(progress.downloaded, progress.total)
+                        })
+                        .map(|pending| pending.version)
+                    }
+                };
+                if let Ok(mut state) = progress.lock() {
+                    state.result = Some(result);
+                }
+            })
+            .expect("asset worker");
+        self.spawn_asset_poll(cx);
+        cx.notify();
+    }
+
+    fn spawn_asset_poll(&mut self, cx: &mut Context<Self>) {
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let Ok(active) = this.update(cx, |workspace, cx| {
+                    workspace.poll_asset();
+                    cx.notify();
+                    workspace.asset_job.is_some()
+                }) else {
+                    break;
+                };
+                if !active {
+                    break;
+                }
+            }
+        });
+        self.asset_poll = Some(task);
+    }
+
+    fn poll_asset(&mut self) {
+        let Some(job) = &self.asset_job else {
+            return;
+        };
+        let result = job
+            .progress
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .result
+            .clone();
+        let Some(result) = result else {
+            return;
+        };
+        let kind = job.kind.clone();
+        self.asset_job = None;
+        match result {
+            Ok(detail) => {
+                match &kind {
+                    AssetKind::Runtime(_) | AssetKind::RuntimeArchive(..) => {
+                        self.notice = Some(format!("{}: {}", self.t().installed, detail));
+                    }
+                    AssetKind::Model(_) => {
+                        self.models = inference::scan_models(&self.models_dir);
+                        self.notice = Some(format!("{}: {}", self.t().installed, detail));
+                    }
+                    AssetKind::Update(_) => {
+                        self.update_staged = Some(detail.clone());
+                        self.notice = Some(self.t().restart_to_apply.to_string());
+                    }
+                }
+                self.asset_error = None;
+                self.asset_retry = None;
+            }
+            Err(error) => {
+                let error = if error == "cancelled" {
+                    self.t().download_cancelled.to_string()
+                } else {
+                    error
+                };
+                self.asset_error = Some(error.clone());
+                self.asset_retry = Some(kind);
+                self.notice = Some(error);
+            }
+        }
+    }
+
+    fn check_updates(&mut self, cx: &mut Context<Self>) {
+        if self.update_check.is_some() {
+            return;
+        }
+        let result = Arc::new(Mutex::new(None));
+        self.update_check = Some(UpdateCheck {
+            result: Arc::clone(&result),
+        });
+        self.update_error = None;
+        std::thread::Builder::new()
+            .name("mangascale-update-check".to_string())
+            .spawn(move || {
+                let checked = updates::check_latest();
+                if let Ok(mut slot) = result.lock() {
+                    *slot = Some(checked);
+                }
+            })
+            .expect("update checker");
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(150))
+                    .await;
+                let Ok(done) = this.update(cx, |workspace, cx| {
+                    let checked = workspace.update_check.as_ref().and_then(|check| {
+                        check
+                            .result
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .take()
+                    });
+                    let Some(checked) = checked else {
+                        return false;
+                    };
+                    workspace.update_check = None;
+                    match checked {
+                        Ok(release) => {
+                            workspace.update_release = Some(release);
+                            workspace.update_error = None;
+                        }
+                        Err(error) => workspace.update_error = Some(error),
+                    }
+                    cx.notify();
+                    true
+                }) else {
+                    break;
+                };
+                if done {
+                    break;
+                }
+            }
+        });
+        self.update_task = Some(task);
+        cx.notify();
     }
 
     fn select_step(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -7429,6 +8313,14 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &ShowSettings, _, cx| {
                 this.panel = PanelTab::Settings;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ShowDownloads, _, cx| {
+                this.panel = PanelTab::Downloads;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ShowUpdates, _, cx| {
+                this.panel = PanelTab::Updates;
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ShowPlugins, _, cx| {
@@ -8176,12 +9068,24 @@ fn writer_directory(path: Option<&Path>, folder: bool) -> Option<PathBuf> {
 }
 
 fn engine_model_path(model: &ModelRef, models_dir: &Path, engine: EngineChoice) -> Option<PathBuf> {
-    if engine != EngineChoice::PyTorchCuda {
-        return resolve_model(model, models_dir);
-    }
-    match model {
-        ModelRef::Named(name) => Some(models_dir.join(format!("{name}.onnx"))),
-        ModelRef::Path(path) => Some(path.clone()),
+    match engine {
+        EngineChoice::OnnxCuda | EngineChoice::OnnxCpu => resolve_model(model, models_dir),
+        EngineChoice::PyTorchCuda | EngineChoice::Auto => match model {
+            ModelRef::Named(name) => {
+                for extension in ["pth", "safetensors"] {
+                    let path = models_dir.join(format!("{name}.{extension}"));
+                    if path.is_file() {
+                        return Some(path);
+                    }
+                }
+                if engine == EngineChoice::PyTorchCuda {
+                    None
+                } else {
+                    resolve_model(model, models_dir)
+                }
+            }
+            ModelRef::Path(path) => path.is_file().then(|| path.clone()),
+        },
     }
 }
 
@@ -8239,17 +9143,20 @@ fn run_files(
     model: PathBuf,
     device: DeviceChoice,
     engine: EngineChoice,
+    dtype: String,
+    tile: u32,
     locale: Locale,
     cancel: Arc<AtomicBool>,
 ) {
     let started = Instant::now();
-    let mut backend = match inference::Upscaler::open_with_engine(&model, device, engine) {
-        Ok(backend) => backend,
-        Err(error) => {
-            let _ = sender.send(JobEvent::Failed(i18n::open_error_text(locale, &error)));
-            return;
-        }
-    };
+    let mut backend =
+        match inference::Upscaler::open_with_engine_tile(&model, device, engine, &dtype, tile) {
+            Ok(backend) => backend,
+            Err(error) => {
+                let _ = sender.send(JobEvent::Failed(i18n::open_error_text(locale, &error)));
+                return;
+            }
+        };
     let _ = sender.send(JobEvent::Device(backend.device_label().to_string()));
     if files.len() > 1
         && nodes.iter().any(|node| {

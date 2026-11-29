@@ -247,12 +247,12 @@ fn parse_node(
                 });
             }
             if let Some(dtype) = field(options, "dtype").and_then(Value::as_str)
-                && dtype != "F32"
+                && !matches!(dtype, "F32" | "F16" | "BF16")
             {
                 return Err(PresetError::UnsupportedNode {
                     index,
                     node_type: node_type.to_string(),
-                    detail: "only F32 precision is implemented",
+                    detail: "only F32, F16 and BF16 are implemented",
                 });
             }
             let tile = field(options, "exact_tiler_size")
@@ -728,7 +728,7 @@ mod tests {
 
     #[test]
     fn rejects_machine_precision_that_is_not_implemented() {
-        let text = r#"[{"type":"upscale","options":{"model":"m","dtype":"F16"}}]"#;
+        let text = r#"[{"type":"upscale","options":{"model":"m","dtype":"F8"}}]"#;
         assert!(matches!(
             parse_preset(text).unwrap_err(),
             PresetError::UnsupportedNode { .. }
@@ -738,7 +738,7 @@ mod tests {
     #[test]
     fn lenient_import_preserves_unsupported_precision_nodes() {
         let text = r#"[
-            {"type":"upscale","options":{"model":"m","dtype":"F16"}},
+            {"type":"upscale","options":{"model":"m","dtype":"F8"}},
             {"type":"file_writer","options":{"path":"b.png"}}
         ]"#;
         let preset = parse_preset_lenient(text).unwrap();

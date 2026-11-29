@@ -129,8 +129,21 @@ fn pick_folder_dialog(_title: &str) -> Option<PathBuf> {
 fn pick_model_file(title: &str) -> Option<PathBuf> {
     rfd::FileDialog::new()
         .set_title(title)
-        .add_filter("ONNX models", &["onnx"])
+        .add_filter("MangaScale models", &["onnx", "pth", "safetensors"])
         .pick_file()
+}
+
+#[cfg(windows)]
+fn pick_runtime_archive(title: &str) -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title(title)
+        .add_filter("Runtime archives", &["zip"])
+        .pick_file()
+}
+
+#[cfg(not(windows))]
+fn pick_runtime_archive(_title: &str) -> Option<PathBuf> {
+    None
 }
 
 #[cfg(not(windows))]
