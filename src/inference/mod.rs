@@ -7,6 +7,7 @@
 
 #[cfg(windows)]
 pub mod fft;
+mod reference;
 pub mod tiling;
 
 use std::path::{Path, PathBuf};
@@ -282,7 +283,7 @@ impl ActiveDevice {
     }
 }
 
-pub struct Upscaler {
+struct OnnxUpscaler {
     session: Session,
     info: ModelInfo,
     device: ActiveDevice,
@@ -300,7 +301,75 @@ fn cuda_options(builder: SessionBuilder) -> Result<SessionBuilder, ort::Error<Se
     builder.with_operators(domain)?.with_memory_pattern(false)
 }
 
+enum Backend {
+    Onnx(OnnxUpscaler),
+    Reference(reference::ReferenceUpscaler),
+}
+
+pub struct Upscaler {
+    backend: Backend,
+}
+
 impl Upscaler {
+    pub fn open(path: &Path, choice: DeviceChoice) -> Result<Self, OpenError> {
+        if let Some(reference) = reference::ReferenceUpscaler::open_if_enabled(path, choice)? {
+            return Ok(Self {
+                backend: Backend::Reference(reference),
+            });
+        }
+        Ok(Self {
+            backend: Backend::Onnx(OnnxUpscaler::open(path, choice)?),
+        })
+    }
+}
+
+impl UpscaleBackend for Upscaler {
+    fn device_label(&self) -> &str {
+        match &self.backend {
+            Backend::Onnx(backend) => backend.device_label(),
+            Backend::Reference(backend) => backend.device_label(),
+        }
+    }
+
+    fn scale(&self) -> u32 {
+        match &self.backend {
+            Backend::Onnx(backend) => backend.scale(),
+            Backend::Reference(backend) => backend.scale(),
+        }
+    }
+
+    fn upscale(
+        &mut self,
+        input: &RgbImage,
+        tiler: Tiler,
+        tile: u32,
+        progress: ProgressFn<'_>,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<RgbImage, RunError> {
+        match &mut self.backend {
+            Backend::Onnx(backend) => backend.upscale(input, tiler, tile, progress, cancel),
+            Backend::Reference(backend) => backend.upscale(input, tiler, tile, progress, cancel),
+        }
+    }
+
+    fn upscale_float(
+        &mut self,
+        input: &RgbImage,
+        tiler: Tiler,
+        tile: u32,
+        progress: ProgressFn<'_>,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Frame, RunError> {
+        match &mut self.backend {
+            Backend::Onnx(backend) => backend.upscale_float(input, tiler, tile, progress, cancel),
+            Backend::Reference(backend) => {
+                backend.upscale_float(input, tiler, tile, progress, cancel)
+            }
+        }
+    }
+}
+
+impl OnnxUpscaler {
     pub fn open(path: &Path, choice: DeviceChoice) -> Result<Self, OpenError> {
         if !path.is_file() {
             return Err(OpenError::MissingFile(path.to_path_buf()));
@@ -433,14 +502,6 @@ impl Upscaler {
             device,
             pad_even,
         })
-    }
-
-    pub fn info(&self) -> &ModelInfo {
-        &self.info
-    }
-
-    pub fn device(&self) -> ActiveDevice {
-        self.device
     }
 
     fn run_tile(&mut self, tile: &RgbImage) -> Result<(u32, u32, Vec<f32>), RunError> {
@@ -580,7 +641,7 @@ fn session_error(device: DeviceChoice, detail: String) -> OpenError {
     OpenError::Session { device, detail }
 }
 
-impl UpscaleBackend for Upscaler {
+impl UpscaleBackend for OnnxUpscaler {
     fn device_label(&self) -> &str {
         self.device.label()
     }

@@ -15,6 +15,9 @@ New-Item -ItemType Directory -Path $RuntimeDir -Force | Out-Null
 Copy-Item $ExePath (Join-Path $Stage 'MangaScale.exe')
 Copy-Item (Join-Path $Repo 'LICENSE') $Stage
 Copy-Item (Join-Path $Repo 'THIRD-PARTY-NOTICES.md') $Stage
+$Compat = Join-Path $Stage 'compat-host'
+New-Item -ItemType Directory -Path $Compat -Force | Out-Null
+Copy-Item (Join-Path $Repo 'compat-host/gfisr-reference.py') $Compat
 
 $SourceRuntime = Join-Path $Repo '.omp/runtime'
 if ($Runtime -eq 'cpu') {
