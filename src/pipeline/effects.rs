@@ -47,7 +47,7 @@ fn to_gray(frame: &Frame) -> Frame {
         } else {
             r
         };
-        data.push(0.2126 * r + 0.7152 * g + 0.0722 * b);
+        data.push(0.2627 * r + 0.6780 * g + 0.0593 * b);
     }
     Frame::new(frame.width, frame.height, 1, data)
 }
