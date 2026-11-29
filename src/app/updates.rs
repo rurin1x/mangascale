@@ -1,12 +1,9 @@
-//! Signed-by-checksum application updates from the fixed Releases source.
-//!
-//! A downloaded package is staged under the user config directory. The
-//! executable is replaced on the next launch, after the running process no
-//! longer holds a lock on it, with the previous executable kept for rollback.
+//! Checksum-verified application updates installed alongside existing builds.
 
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::AtomicBool;
 
 use serde::{Deserialize, Serialize};
@@ -68,10 +65,16 @@ pub fn check_latest() -> Result<Release, String> {
 }
 
 pub fn latest_update(release: &Release) -> Option<&ReleaseAsset> {
-    release.assets.iter().find(|asset| {
-        let name = asset.name.to_ascii_lowercase();
-        name.ends_with(".zip") && (name.contains("win64") || name.contains("windows"))
-    })
+    release
+        .assets
+        .iter()
+        .find(|asset| asset.name.eq_ignore_ascii_case("MangaScale-base.zip"))
+        .or_else(|| {
+            release.assets.iter().find(|asset| {
+                let name = asset.name.to_ascii_lowercase();
+                name.ends_with(".zip") && (name.contains("win64") || name.contains("windows"))
+            })
+        })
 }
 
 pub fn is_newer(candidate: &str, current: &str) -> bool {
@@ -117,33 +120,47 @@ pub fn stage_update(
     let version = release.tag_name.trim_start_matches('v').to_string();
     let root = settings::config_dir().join("updates");
     fs::create_dir_all(&root).map_err(|error| error.to_string())?;
-    let archive = root.join(format!("{version}.zip"));
-    downloads::download_file(
-        &asset.browser_download_url,
-        &archive,
-        Some(&hash),
-        Some(asset.size),
-        cancel,
-        progress,
-    )?;
-    let staged = root.join(format!("{version}.staged"));
-    let _ = fs::remove_dir_all(&staged);
-    downloads::extract_zip(&archive, &staged)?;
     let executable =
         std::env::current_exe().map_err(|error| format!("could not locate MangaScale: {error}"))?;
-    if !staged
-        .join(executable.file_name().unwrap_or_default())
-        .is_file()
-    {
-        return Err("the update package does not contain the MangaScale executable".to_string());
-    }
+    let executable = read_pending()
+        .filter(|previous| previous.contains_package(&executable))
+        .map_or(executable, |previous| previous.executable);
+    let staged = loop {
+        let directory =
+            crate::fsutil::temp_path(&root.join("MangaScale")).with_extension("package");
+        match fs::create_dir(&directory) {
+            Ok(()) => break directory,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.to_string()),
+        }
+    };
+    let archive = staged.with_extension("zip");
     let pending = PendingUpdate {
         version,
         staged,
         executable,
         package: asset.name.clone(),
     };
-    write_pending(&pending)?;
+    let result = (|| {
+        downloads::download_file(
+            &asset.browser_download_url,
+            &archive,
+            Some(&hash),
+            Some(asset.size),
+            cancel,
+            progress,
+        )?;
+        downloads::extract_zip(&archive, &pending.staged)?;
+        if !pending.package_executable().is_file() {
+            return Err("the update package does not contain MangaScale.exe".to_string());
+        }
+        write_pending(&pending)
+    })();
+    let _ = fs::remove_file(&archive);
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&pending.staged);
+    }
+    result?;
     Ok(pending)
 }
 
@@ -173,73 +190,65 @@ pub fn read_pending() -> Option<PendingUpdate> {
     serde_json::from_str(&text).ok()
 }
 
-/// Apply a staged package before the window starts. The currently running
-/// executable is moved aside, then the new files are merged into the install
-/// directory. Configuration and model folders are outside the install path.
-pub fn apply_pending() -> Result<Option<String>, String> {
+impl PendingUpdate {
+    fn package_executable(&self) -> PathBuf {
+        self.staged.join("MangaScale.exe")
+    }
+
+    fn contains_package(&self, executable: &Path) -> bool {
+        executable
+            .parent()
+            .filter(|parent| parent.extension().is_some_and(|ext| ext == "package"))
+            .and_then(Path::parent)
+            .zip(self.staged.parent())
+            .is_some_and(|(actual, expected)| same_path(actual, expected))
+    }
+}
+
+fn same_path(left: &Path, right: &Path) -> bool {
+    left.canonicalize()
+        .is_ok_and(|left| right.canonicalize().is_ok_and(|right| left == right))
+}
+
+pub(crate) fn installation_executable() -> Option<PathBuf> {
+    let current = std::env::current_exe().ok()?;
+    Some(
+        read_pending()
+            .filter(|pending| pending.contains_package(&current))
+            .map_or(current, |pending| pending.executable),
+    )
+}
+
+pub fn launch_update() -> Result<bool, String> {
     let Some(pending) = read_pending() else {
-        return Ok(None);
+        return Ok(false);
     };
-    apply_pending_at(&pending, Some(&pending_path()))
+    let current = std::env::current_exe().map_err(|error| error.to_string())?;
+    launch_update_from(&pending, &current, std::env::args_os().skip(1))
 }
 
-fn apply_pending_at(
+fn launch_update_from(
     pending: &PendingUpdate,
-    pending_file: Option<&Path>,
-) -> Result<Option<String>, String> {
-    if !pending.staged.is_dir() {
-        if let Some(path) = pending_file {
-            let _ = fs::remove_file(path);
-        }
-        return Err("the staged update is missing".to_string());
+    current: &Path,
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Result<bool, String> {
+    let args: Vec<_> = args.into_iter().collect();
+    let target = pending.package_executable();
+    if args.iter().any(|arg| arg == "--skip-update")
+        || !is_newer(&pending.version, current_version())
+        || !(pending.contains_package(current) || same_path(current, &pending.executable))
+        || same_path(current, &target)
+    {
+        return Ok(false);
     }
-    let install = pending
-        .executable
-        .parent()
-        .ok_or_else(|| "MangaScale has no install directory".to_string())?
-        .to_path_buf();
-    let previous_exe = pending.executable.with_file_name(format!(
-        "{}.previous",
-        pending
-            .executable
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("MangaScale.exe")
-    ));
-    let _ = fs::remove_file(&previous_exe);
-    let had_executable = pending.executable.exists();
-    if had_executable {
-        fs::rename(&pending.executable, &previous_exe)
-            .map_err(|error| format!("could not move the running executable aside: {error}"))?;
-    }
-    let copy_result = copy_tree(&pending.staged, &install);
-    if let Err(error) = copy_result {
-        if had_executable {
-            let _ = fs::rename(&previous_exe, &pending.executable);
-        }
-        return Err(format!("could not apply the update: {error}"));
-    }
-    if let Some(path) = pending_file {
-        let _ = fs::remove_file(path);
-    }
-    let _ = fs::remove_dir_all(&pending.staged);
-    Ok(Some(pending.version.clone()))
-}
-
-fn copy_tree(source: &Path, destination: &Path) -> Result<(), String> {
-    fs::create_dir_all(destination).map_err(|error| error.to_string())?;
-    for entry in fs::read_dir(source).map_err(|error| error.to_string())? {
-        let entry = entry.map_err(|error| error.to_string())?;
-        let path = entry.path();
-        let target = destination.join(entry.file_name());
-        if path.is_dir() {
-            copy_tree(&path, &target)?;
-        } else {
-            fs::copy(&path, &target)
-                .map_err(|error| format!("could not write {}: {error}", target.display()))?;
-        }
-    }
-    Ok(())
+    let target = target
+        .canonicalize()
+        .map_err(|error| format!("could not locate the staged update: {error}"))?;
+    Command::new(target)
+        .args(args)
+        .spawn()
+        .map_err(|error| format!("could not start the update: {error}"))?;
+    Ok(true)
 }
 
 pub fn read_release_notes(release: &Release) -> &str {
@@ -301,54 +310,49 @@ mod tests {
     }
 
     #[test]
-    fn staged_tree_is_merged_without_deleting_other_files() {
-        let dir =
-            std::env::temp_dir().join(format!("mangascale-update-apply-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let staged = dir.join("staged");
-        let install = dir.join("install");
-        fs::create_dir_all(staged.join("runtime")).unwrap();
-        fs::create_dir_all(&install).unwrap();
-        fs::write(staged.join("MangaScale.exe"), b"new").unwrap();
-        fs::write(staged.join("runtime/new.dll"), b"dll").unwrap();
-        fs::write(install.join("MangaScale.exe"), b"old").unwrap();
-        fs::write(install.join("keep.txt"), b"keep").unwrap();
-        copy_tree(&staged, &install).unwrap();
-        assert_eq!(fs::read(install.join("MangaScale.exe")).unwrap(), b"new");
-        assert_eq!(fs::read(install.join("keep.txt")).unwrap(), b"keep");
-        assert!(install.join("runtime/new.dll").is_file());
-        let _ = fs::remove_dir_all(&dir);
+    fn prefers_the_package_produced_by_the_release_script() {
+        let asset = |name: &str| ReleaseAsset {
+            name: name.into(),
+            size: 1,
+            browser_download_url: String::new(),
+            digest: None,
+        };
+        let release = Release {
+            tag_name: "0.2.0".into(),
+            name: String::new(),
+            body: String::new(),
+            assets: vec![asset("MangaScale-win64.zip"), asset("MangaScale-base.zip")],
+        };
+        assert_eq!(latest_update(&release).unwrap().name, "MangaScale-base.zip");
     }
 
     #[test]
-    fn pending_update_replaces_the_executable_and_keeps_a_rollback_copy() {
-        let dir =
-            std::env::temp_dir().join(format!("mangascale-update-pending-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+    fn unusable_update_keeps_the_original_installation() {
+        let dir = crate::fsutil::temp_path(&std::env::temp_dir().join("mangascale-update"));
         let install = dir.join("install");
-        let staged = dir.join("staged");
+        let staged = dir.join("staged.package");
         fs::create_dir_all(&install).unwrap();
         fs::create_dir_all(&staged).unwrap();
         let executable = install.join("MangaScale.exe");
         fs::write(&executable, b"old").unwrap();
-        fs::write(staged.join("MangaScale.exe"), b"new").unwrap();
         fs::write(install.join("settings-adjacent.txt"), b"keep").unwrap();
         let pending = PendingUpdate {
             version: "9.9.9".into(),
-            staged: staged.clone(),
+            staged,
             executable: executable.clone(),
-            package: "MangaScale-9.9.9-win64.zip".into(),
+            package: "MangaScale-base.zip".into(),
         };
-        apply_pending_at(&pending, None).unwrap();
-        assert_eq!(fs::read(&executable).unwrap(), b"new");
-        assert_eq!(
-            fs::read(install.join("MangaScale.exe.previous")).unwrap(),
-            b"old"
-        );
+
+        assert!(launch_update_from(&pending, &executable, []).is_err());
+        fs::write(pending.package_executable(), b"incomplete").unwrap();
+        assert!(!launch_update_from(&pending, &executable, ["--skip-update".into()]).unwrap());
+        assert!(!launch_update_from(&pending, &pending.package_executable(), []).unwrap());
+        assert!(launch_update_from(&pending, &executable, []).is_err());
+        assert_eq!(fs::read(&executable).unwrap(), b"old");
         assert_eq!(
             fs::read(install.join("settings-adjacent.txt")).unwrap(),
             b"keep"
         );
-        let _ = fs::remove_dir_all(&dir);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

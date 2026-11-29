@@ -84,8 +84,7 @@ pub fn runtime_dir() -> PathBuf {
     if let Some(runtime) = crate::app::runtimes::active_onnx_runtime() {
         return runtime.root;
     }
-    let exe_dir = std::env::current_exe()
-        .ok()
+    let exe_dir = crate::app::updates::installation_executable()
         .and_then(|path| path.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."));
     let portable = exe_dir.join("runtime");

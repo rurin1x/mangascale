@@ -300,7 +300,7 @@ pub fn portable_runtime_dir() -> Option<PathBuf> {
     if std::env::var_os("MANGASCALE_CONFIG_DIR").is_some() {
         return None;
     }
-    let exe = std::env::current_exe().ok()?;
+    let exe = super::updates::installation_executable()?;
     let directory = exe.parent()?.join("runtime");
     if std::fs::create_dir_all(&directory).is_err() {
         return None;
@@ -400,8 +400,7 @@ pub fn onnx_runtime_available() -> bool {
     if active_onnx_runtime().is_some() {
         return true;
     }
-    std::env::current_exe()
-        .ok()
+    super::updates::installation_executable()
         .and_then(|path| path.parent().map(Path::to_path_buf))
         .is_some_and(|directory| directory.join("runtime").join("onnxruntime.dll").is_file())
 }

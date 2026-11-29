@@ -160,7 +160,10 @@ pub fn run() {
     };
     let system_languages = i18n::system_languages();
     let locale = i18n::resolve(settings.language, &system_languages);
-    let initial = std::env::args().nth(1).map(PathBuf::from);
+    let initial = std::env::args_os()
+        .skip(1)
+        .find(|arg| arg != "--skip-update")
+        .map(PathBuf::from);
     gpui_platform::application()
         .with_assets(crate::ui::Assets)
         .run(move |cx: &mut App| {
@@ -7883,7 +7886,7 @@ impl Workspace {
                             div()
                                 .text_xs()
                                 .text_color(rgb(theme::MUTED))
-                                .child(self.setup_step_text(&t, &progress)),
+                                .child(self.setup_step_text(t, &progress)),
                         )
                         .child(
                             div()
@@ -8123,15 +8126,14 @@ impl Workspace {
     }
 
     fn select_setup_profile(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some(setup) = &mut self.setup {
-            if setup
+        if let Some(setup) = &mut self.setup
+            && setup
                 .profiles
                 .get(index)
                 .is_some_and(|profile| profile.available)
-            {
-                setup.selected = index;
-                setup.error = None;
-            }
+        {
+            setup.selected = index;
+            setup.error = None;
         }
         cx.notify();
     }
