@@ -311,6 +311,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn installed(id: &str, sandbox: Sandbox, enabled: bool, granted: &[&str]) -> InstalledPlugin {
+        InstalledPlugin {
+            manifest: PluginManifest {
+                id: id.to_string(),
+                name: id.to_string(),
+                version: "1.0.0".to_string(),
+                api: crate::compat::PLUGIN_API,
+                description: None,
+                descriptions: Default::default(),
+                entry: "index.js".to_string(),
+                integrity: None,
+                caps: vec!["pipeline".to_string()],
+                sandbox,
+                requires: Default::default(),
+            },
+            source: "source".to_string(),
+            cached_manifest: std::path::PathBuf::from("cached/plugin.json"),
+            enabled,
+            granted: granted.iter().map(|cap| cap.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn workers_need_the_worker_sandbox_and_pipeline_grant() {
+        let store = PluginStore {
+            installed: vec![
+                installed("test.page", Sandbox::Page, true, &["pipeline"]),
+                installed("test.worker", Sandbox::Worker, true, &[]),
+                installed("test.disabled", Sandbox::Worker, false, &["pipeline"]),
+                installed("test.runner", Sandbox::Worker, true, &["pipeline"]),
+            ],
+        };
+        let ids: Vec<&str> = store
+            .workers()
+            .map(|plugin| plugin.manifest.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["test.runner"]);
+    }
+
     #[test]
     fn refuses_an_entry_outside_the_manifest_folder() {
         let dir =

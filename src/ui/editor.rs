@@ -803,6 +803,7 @@ impl Workspace {
         let code = matches!(self.editing.as_ref(), Some(Editing::Code));
         let add_search = matches!(self.editing.as_ref(), Some(Editing::AddSearch));
         let swap_search = matches!(self.editing.as_ref(), Some(Editing::SwapSearch));
+        let preset_name = matches!(self.editing.as_ref(), Some(Editing::PresetName));
         let ctrl = event.keystroke.modifiers.control;
         let total = self.edit_buffer.chars().count();
         match event.keystroke.key.as_str() {
@@ -841,7 +842,12 @@ impl Workspace {
             }
             "enter" if add_search => self.add_first_match(cx),
             "enter" if swap_search => self.swap_first_match(cx),
-            "enter" if !code => self.commit_edit(cx),
+            "enter" if !code => {
+                self.commit_edit(cx);
+                if preset_name {
+                    self.save_user_preset(cx);
+                }
+            }
             "escape" if add_search || swap_search => {
                 self.dismiss_overlays();
                 cx.notify();
@@ -2122,6 +2128,8 @@ impl Workspace {
         if self.running.is_some() || self.plugin_pending || self.extracting {
             return;
         }
+        self.finish_inline_edit(cx);
+        self.dismiss_overlays();
         let workers: Vec<InstalledPlugin> = self.plugin_store.workers().cloned().collect();
         if workers.is_empty() {
             if let Some(output) = self.output.clone() {
@@ -2427,6 +2435,25 @@ impl Workspace {
         self.panel = PanelTab::Run;
         self.spawn_poll(cx);
         cx.notify();
+    }
+
+    fn cancel_or_dismiss(&mut self, cx: &mut Context<Self>) {
+        let overlay = self.add_menu
+            || self.swap_menu.is_some()
+            || self.preset_menu
+            || self.panel_more
+            || self.models_open
+            || self.language_menu
+            || self.open_choice.is_some();
+        if self.editing.is_some() || overlay {
+            self.editing = None;
+            self.edit_buffer.clear();
+            self.edit_caret = 0;
+            self.dismiss_overlays();
+            cx.notify();
+        } else {
+            self.cancel(cx);
+        }
     }
 
     fn cancel(&mut self, cx: &mut Context<Self>) {
@@ -5329,6 +5356,7 @@ impl Workspace {
 
     fn code_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.t();
+        let narrow = self.right_width <= 484.0;
         let editing = matches!(self.editing, Some(Editing::Code));
         let text = if editing {
             self.edit_text()
@@ -5401,13 +5429,19 @@ impl Workspace {
                             .flex()
                             .items_center()
                             .gap(px(8.))
+                            .when(narrow, |this| {
+                                this.flex_basis(relative(1.0))
+                                    .flex_grow()
+                                    .flex_shrink()
+                                    .min_w(px(0.))
+                            })
                             .child(div().text_sm().text_color(rgb(theme::TEXT)).child(t.preset))
                             .child(
                                 div()
                                     .id("code-preset")
                                     .h(px(32.))
-                                    .flex_1()
-                                    .min_w(px(0.))
+                                    .when(narrow, |this| this.flex_1().min_w(px(0.)))
+                                    .when(!narrow, |this| this.w(px(180.)).flex_shrink_0())
                                     .flex()
                                     .items_center()
                                     .justify_between()
@@ -7549,7 +7583,7 @@ impl Render for Workspace {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| this.key_input(event, cx)))
             .on_action(cx.listener(|this, _: &RunNow, _, cx| this.start_run(cx)))
-            .on_action(cx.listener(|this, _: &CancelNow, _, cx| this.cancel(cx)))
+            .on_action(cx.listener(|this, _: &CancelNow, _, cx| this.cancel_or_dismiss(cx)))
             .on_action(cx.listener(|this, _: &OpenSource, _, cx| this.choose_source(cx)))
             .on_action(cx.listener(|this, _: &OpenOutput, _, cx| this.choose_output(cx)))
             .on_action(cx.listener(|this, _: &ShowInstructions, _, cx| {
@@ -8653,6 +8687,36 @@ fn run_plugin_chain(
     Ok((config, names))
 }
 
+fn run_process_with_timeout(
+    mut command: std::process::Command,
+    limit: Duration,
+) -> Result<std::process::Output, String> {
+    let mut child = command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|error| error.to_string())?;
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().map_err(|error| error.to_string()),
+            Ok(None) if started.elapsed() < limit => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("plugin host timed out after {} s", limit.as_secs()));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error.to_string());
+            }
+        }
+    }
+}
+
 fn run_worker_plugin(
     manifest_path: &Path,
     manifest: &compat::PluginManifest,
@@ -8701,7 +8765,9 @@ fn run_worker_plugin(
         config_path.to_string_lossy().into_owned(),
         output_path.to_string_lossy().into_owned(),
     ];
-    let output = std::process::Command::new(node).args(&args).output();
+    let mut command = std::process::Command::new(node);
+    command.args(&args);
+    let output = run_process_with_timeout(command, Duration::from_secs(30));
     let result = match output {
         Ok(output) if output.status.success() => {
             let size = std::fs::metadata(&output_path)
