@@ -421,3 +421,54 @@ pub fn cvt_color(frame: &mut Frame, kind: CvtColorType) {
         _ => {}
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_reference_filter_round_trips_and_resizes() {
+        let filters = [
+            ResizeFilter::Nearest,
+            ResizeFilter::Box,
+            ResizeFilter::Sbox4,
+            ResizeFilter::Sbox8,
+            ResizeFilter::Ibox,
+            ResizeFilter::Linear,
+            ResizeFilter::Slinear4,
+            ResizeFilter::Slinear8,
+            ResizeFilter::Ilinear,
+            ResizeFilter::Hamming,
+            ResizeFilter::Shamming4,
+            ResizeFilter::Shamming8,
+            ResizeFilter::Ihamming,
+            ResizeFilter::CatmullRom,
+            ResizeFilter::Scatmullrom4,
+            ResizeFilter::Scatmullrom8,
+            ResizeFilter::Icatmullrom,
+            ResizeFilter::Mitchell,
+            ResizeFilter::Smitchell4,
+            ResizeFilter::Smitchell8,
+            ResizeFilter::Imitchell,
+            ResizeFilter::Lanczos,
+            ResizeFilter::Slanczos4,
+            ResizeFilter::Slanczos8,
+            ResizeFilter::Ilanczos,
+            ResizeFilter::Gauss,
+            ResizeFilter::Sgauss4,
+            ResizeFilter::Sgauss8,
+            ResizeFilter::Igauss,
+            ResizeFilter::Dpid025,
+            ResizeFilter::Dpid05,
+            ResizeFilter::Dpid075,
+            ResizeFilter::Dpid1,
+        ];
+        let frame = Frame::new(8, 8, 1, (0..64).map(|value| value as f32 / 63.0).collect());
+        for filter in filters {
+            assert_eq!(ResizeFilter::from_wire(filter.wire()), Some(filter));
+            let out = resize(&frame, 4, 16, filter);
+            assert_eq!((out.width, out.height), (4, 16));
+            assert!(out.data.iter().all(|value| value.is_finite()));
+        }
+    }
+}

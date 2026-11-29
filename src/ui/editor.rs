@@ -1255,10 +1255,11 @@ impl Workspace {
             return Some(self.t().run_no_output.to_string());
         }
         if let (Some(source), Some(output)) = (&self.source, &self.output) {
-            let same = std::fs::canonicalize(source)
-                .ok()
-                .zip(std::fs::canonicalize(output).ok())
-                .is_some_and(|(source, output)| source == output);
+            let same = source == output
+                || std::fs::canonicalize(source)
+                    .ok()
+                    .zip(std::fs::canonicalize(output).ok())
+                    .is_some_and(|(source, output)| source == output);
             if same {
                 return Some(match self.locale {
                     Locale::En => "Source and output folders must differ.".to_string(),
@@ -3788,24 +3789,35 @@ impl Workspace {
                 "box",
                 "sbox4",
                 "sbox8",
+                "ibox",
                 "linear",
                 "slinear4",
                 "slinear8",
+                "ilinear",
                 "hamming",
                 "shamming4",
                 "shamming8",
+                "ihamming",
                 "catmullrom",
                 "scatmullrom4",
                 "scatmullrom8",
+                "icatmullrom",
                 "mitchell",
                 "smitchell4",
                 "smitchell8",
+                "imitchell",
                 "lanczos",
                 "slanczos4",
                 "slanczos8",
+                "ilanczos",
                 "gauss",
                 "sgauss4",
                 "sgauss8",
+                "igauss",
+                "dpid_0.25",
+                "dpid_0.5",
+                "dpid_0.75",
+                "dpid_1",
             ],
             ChoiceField::NoiseMode => vec!["rgb", "gray", "chrome"],
             ChoiceField::WriterFormat => vec!["png", "jpeg"],
@@ -5320,7 +5332,8 @@ fn set_number(node: &mut EditorNode, field: NumField, text: &str) {
 }
 
 fn archive_path(source: &Path) -> PathBuf {
-    PathBuf::from(format!("{}.zip", source.display()))
+    let text = source.to_string_lossy();
+    PathBuf::from(format!("{}.zip", text.trim_end_matches(['/', '\\'])))
 }
 
 /// Extract `${source}.zip` next to a folder reader. `enclosed_name` rejects
@@ -5338,6 +5351,9 @@ fn unarchive_zip(source: &Path) -> Result<usize, String> {
         source.to_path_buf()
     };
     std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+    if zip.len() > 100_000 {
+        return Err("archive has more than 100000 entries".to_string());
+    }
     let mut total = 0u64;
     let mut count = 0usize;
     for index in 0..zip.len() {
@@ -5502,24 +5518,35 @@ fn cycle_filter(filter: parity::ResizeFilter) -> parity::ResizeFilter {
         parity::ResizeFilter::Box,
         parity::ResizeFilter::Sbox4,
         parity::ResizeFilter::Sbox8,
+        parity::ResizeFilter::Ibox,
         parity::ResizeFilter::Linear,
         parity::ResizeFilter::Slinear4,
         parity::ResizeFilter::Slinear8,
+        parity::ResizeFilter::Ilinear,
         parity::ResizeFilter::Hamming,
         parity::ResizeFilter::Shamming4,
         parity::ResizeFilter::Shamming8,
+        parity::ResizeFilter::Ihamming,
         parity::ResizeFilter::CatmullRom,
         parity::ResizeFilter::Scatmullrom4,
         parity::ResizeFilter::Scatmullrom8,
+        parity::ResizeFilter::Icatmullrom,
         parity::ResizeFilter::Mitchell,
         parity::ResizeFilter::Smitchell4,
         parity::ResizeFilter::Smitchell8,
+        parity::ResizeFilter::Imitchell,
         parity::ResizeFilter::Lanczos,
         parity::ResizeFilter::Slanczos4,
         parity::ResizeFilter::Slanczos8,
+        parity::ResizeFilter::Ilanczos,
         parity::ResizeFilter::Gauss,
         parity::ResizeFilter::Sgauss4,
         parity::ResizeFilter::Sgauss8,
+        parity::ResizeFilter::Igauss,
+        parity::ResizeFilter::Dpid025,
+        parity::ResizeFilter::Dpid05,
+        parity::ResizeFilter::Dpid075,
+        parity::ResizeFilter::Dpid1,
     ];
     let index = filters
         .iter()
