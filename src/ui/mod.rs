@@ -6,9 +6,63 @@ pub mod markdown;
 mod theme;
 pub use editor::run as run_editor;
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 
-use gpui::Window;
+use gpui::{AssetSource, Result, SharedString, Window};
+
+/// Icons are embedded so an installed package needs no adjacent asset folder.
+/// The paths are the Tabler outline set used by the reference editor.
+pub struct Assets;
+
+macro_rules! icons {
+    ($($name:literal => $file:literal),* $(,)?) => {
+        impl AssetSource for Assets {
+            fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+                match path {
+                    $($name => Ok(Some(Cow::Borrowed(include_bytes!(concat!("../../assets/icons/", $file))))),)*
+                    _ => Ok(None),
+                }
+            }
+
+            fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+                Ok(if path == "icons" {
+                    vec![$(SharedString::from($file)),*]
+                } else {
+                    Vec::new()
+                })
+            }
+        }
+    };
+}
+
+icons! {
+    "icons/arrow-down.svg" => "arrow-down.svg",
+    "icons/arrow-up.svg" => "arrow-up.svg",
+    "icons/check.svg" => "check.svg",
+    "icons/chevron-down.svg" => "chevron-down.svg",
+    "icons/chevron-left.svg" => "chevron-left.svg",
+    "icons/chevron-right.svg" => "chevron-right.svg",
+    "icons/chevron-up.svg" => "chevron-up.svg",
+    "icons/chevrons-down.svg" => "chevrons-down.svg",
+    "icons/chevrons-up.svg" => "chevrons-up.svg",
+    "icons/copy.svg" => "copy.svg",
+    "icons/download.svg" => "download.svg",
+    "icons/drag-drop.svg" => "drag-drop.svg",
+    "icons/layout-sidebar.svg" => "layout-sidebar.svg",
+    "icons/layout-sidebar-right.svg" => "layout-sidebar-right.svg",
+    "icons/menu-2.svg" => "menu-2.svg",
+    "icons/pencil.svg" => "pencil.svg",
+    "icons/play.svg" => "play.svg",
+    "icons/plus.svg" => "plus.svg",
+    "icons/refresh.svg" => "refresh.svg",
+    "icons/search.svg" => "search.svg",
+    "icons/stop.svg" => "stop.svg",
+    "icons/swap.svg" => "swap.svg",
+    "icons/trash.svg" => "trash.svg",
+    "icons/upload.svg" => "upload.svg",
+    "icons/x.svg" => "x.svg",
+}
 
 /// Keep the system titlebar dark like the rest of the editor, independent of
 /// the Windows app theme.
@@ -43,19 +97,6 @@ fn pick_folder_dialog(title: &str) -> Option<PathBuf> {
 
 #[cfg(not(windows))]
 fn pick_folder_dialog(_title: &str) -> Option<PathBuf> {
-    None
-}
-
-#[cfg(windows)]
-fn pick_preset_file(title: &str) -> Option<PathBuf> {
-    rfd::FileDialog::new()
-        .set_title(title)
-        .add_filter("JSON presets", &["json"])
-        .pick_file()
-}
-
-#[cfg(not(windows))]
-fn pick_preset_file(_title: &str) -> Option<PathBuf> {
     None
 }
 

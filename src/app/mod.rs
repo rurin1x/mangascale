@@ -2,6 +2,7 @@
 //! translates input into these methods and paints the typed state it returns.
 
 pub mod batch;
+pub mod presets;
 pub mod settings;
 
 use std::path::{Path, PathBuf};

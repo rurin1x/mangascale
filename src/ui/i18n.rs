@@ -165,6 +165,13 @@ pub struct Strings {
     pub format_jpeg: &'static str,
     pub run: &'static str,
     pub cancel: &'static str,
+    pub run_start: &'static str,
+    pub run_resume: &'static str,
+    pub run_stop: &'static str,
+    pub run_journal: &'static str,
+    pub run_clear_journal: &'static str,
+    pub run_local: &'static str,
+    pub run_check: &'static str,
     pub cancelling: &'static str,
     pub save_result: &'static str,
     pub preview_source: &'static str,
@@ -336,6 +343,13 @@ pub struct Strings {
     pub field_unarchive: &'static str,
     pub field_recursive: &'static str,
     pub stock_presets: &'static str,
+    pub preset_name_placeholder: &'static str,
+    pub preset_save: &'static str,
+    pub preset_delete: &'static str,
+    pub preset_hide: &'static str,
+    pub preset_restore: &'static str,
+    pub preset_local_note: &'static str,
+    pub preset_applied: &'static str,
     pub files_label: &'static str,
     pub succeeded_label: &'static str,
     pub failed_label: &'static str,
@@ -434,6 +448,13 @@ pub const EN: Strings = Strings {
     format_jpeg: "JPEG",
     run: "Run",
     cancel: "Cancel",
+    run_start: "Start",
+    run_resume: "Resume",
+    run_stop: "Stop",
+    run_journal: "Run journal",
+    run_clear_journal: "Clear the journal",
+    run_local: "Local run",
+    run_check: "Check runtime",
     cancelling: "Cancelling…",
     save_result: "Save result…",
     preview_source: "Source",
@@ -462,7 +483,7 @@ pub const EN: Strings = Strings {
     settings: "Settings",
     refresh: "Refresh",
     settings_save_failed: "Could not save settings:",
-    preset: "Preset",
+    preset: "Presets:",
     import_preset: "Import preset…",
     save_preset: "Save preset…",
     preset_saved: "Preset saved:",
@@ -605,6 +626,13 @@ pub const EN: Strings = Strings {
     field_unarchive: "Extract archives",
     field_recursive: "Include subfolders",
     stock_presets: "Stock presets",
+    preset_name_placeholder: "Preset name",
+    preset_save: "Save",
+    preset_delete: "Delete",
+    preset_hide: "Hide stock preset",
+    preset_restore: "Restore stock",
+    preset_local_note: "Presets are kept in MangaScale's config folder.",
+    preset_applied: "Preset applied:",
     files_label: "Files",
     succeeded_label: "Succeeded",
     failed_label: "Failed",
@@ -703,6 +731,13 @@ pub const RU: Strings = Strings {
     format_jpeg: "JPEG",
     run: "Запуск",
     cancel: "Отмена",
+    run_start: "Запустить",
+    run_resume: "Продолжить",
+    run_stop: "Стоп",
+    run_journal: "Журнал запуска",
+    run_clear_journal: "Очистить журнал",
+    run_local: "Локальный запуск",
+    run_check: "Проверить среду",
     cancelling: "Отмена…",
     save_result: "Сохранить результат…",
     preview_source: "Исходник",
@@ -731,7 +766,7 @@ pub const RU: Strings = Strings {
     settings: "Настройки",
     refresh: "Обновить",
     settings_save_failed: "Не удалось сохранить настройки:",
-    preset: "Пресет",
+    preset: "Пресеты:",
     import_preset: "Импортировать пресет…",
     save_preset: "Сохранить пресет…",
     preset_saved: "Пресет сохранён:",
@@ -874,6 +909,13 @@ pub const RU: Strings = Strings {
     field_unarchive: "Распаковывать архивы",
     field_recursive: "Включать подпапки",
     stock_presets: "Готовые пресеты",
+    preset_name_placeholder: "Название пресета",
+    preset_save: "Сохранить",
+    preset_delete: "Удалить",
+    preset_hide: "Скрыть стоковый пресет",
+    preset_restore: "Вернуть стоковые",
+    preset_local_note: "Пресеты хранятся в папке настроек MangaScale.",
+    preset_applied: "Пресет применён:",
     files_label: "Файлы",
     succeeded_label: "Успешно",
     failed_label: "Ошибок",
@@ -1153,4 +1195,92 @@ mod tests {
         assert_eq!(RU.app_title, EN.app_title);
         assert!(!RU.run.is_empty() && !EN.run.is_empty());
     }
+}
+
+/// Findings about the node stack. Kept apart from the chrome table because
+/// they are assembled with field names and bounds at the call site.
+pub struct DiagnosticStrings {
+    pub title: &'static str,
+    pub empty: &'static str,
+    pub none_enabled: &'static str,
+    pub no_reader: &'static str,
+    pub no_writer: &'static str,
+    pub field: &'static str,
+    pub between: &'static str,
+    pub invalid: &'static str,
+    pub missing_path: &'static str,
+    pub missing_model: &'static str,
+    pub one_reader: &'static str,
+    pub one_writer: &'static str,
+    pub same_model: &'static str,
+    pub unsupported_precision: &'static str,
+    pub unsupported_screentone: &'static str,
+    pub psd_unsupported: &'static str,
+    pub errors: &'static str,
+    pub warnings: &'static str,
+}
+
+const DIAG_EN: DiagnosticStrings = DiagnosticStrings {
+    title: "Config problems",
+    empty: "The stack has no nodes",
+    none_enabled: "Every node is switched off — nothing to run",
+    no_reader: "No enabled folder reader node",
+    no_writer: "No enabled writer node — the result will not be saved",
+    field: "Field “{field}”: {detail}",
+    between: "must be between {min} and {max}",
+    invalid: "invalid value",
+    missing_path: "the path is empty",
+    missing_model: "model file not found",
+    one_reader: "exactly one enabled reader is required",
+    one_writer: "exactly one enabled writer is required",
+    same_model: "upscale nodes in one run must use the same model",
+    unsupported_precision: "this build cannot run this precision",
+    unsupported_screentone: "this build implements grayscale screentone only",
+    psd_unsupported: "PSD composition is not implemented in this build",
+    errors: "Errors",
+    warnings: "Warnings",
+};
+
+const DIAG_RU: DiagnosticStrings = DiagnosticStrings {
+    title: "Проблемы конфига",
+    empty: "В стеке нет нод",
+    none_enabled: "Все ноды выключены — запускать нечего",
+    no_reader: "Нет включённой ноды чтения папки",
+    no_writer: "Нет включённой ноды записи — результат никуда не сохранится",
+    field: "Поле «{field}»: {detail}",
+    between: "допустимо от {min} до {max}",
+    invalid: "недопустимое значение",
+    missing_path: "путь не указан",
+    missing_model: "файл модели не найден",
+    one_reader: "нужен ровно один включённый узел чтения",
+    one_writer: "нужен ровно один включённый узел записи",
+    same_model: "узлы увеличения в одном запуске должны использовать одну модель",
+    unsupported_precision: "эта сборка не умеет запускать такую точность",
+    unsupported_screentone: "в этой сборке реализован только серый скринтон",
+    psd_unsupported: "композиция PSD не реализована в этой сборке",
+    errors: "Ошибок",
+    warnings: "Предупреждений",
+};
+
+pub fn diagnostic_strings(locale: Locale) -> &'static DiagnosticStrings {
+    match locale {
+        Locale::En => &DIAG_EN,
+        Locale::Ru => &DIAG_RU,
+    }
+}
+
+pub fn diag_field(locale: Locale, field: &str, detail: &str) -> String {
+    diagnostic_strings(locale)
+        .field
+        .replace("{field}", field)
+        .replace("{detail}", detail)
+}
+
+pub fn diag_between(locale: Locale, field: &str, min: &str, max: &str) -> String {
+    let strings = diagnostic_strings(locale);
+    diag_field(
+        locale,
+        field,
+        &strings.between.replace("{min}", min).replace("{max}", max),
+    )
 }

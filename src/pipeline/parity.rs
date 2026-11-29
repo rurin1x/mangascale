@@ -371,7 +371,7 @@ impl StockPreset {
             ],
             Self::ColorHeavy => vec![
                 reader("rgb"),
-                upscale("4x_IllustrationJaNai_V3detail_DAT2_28k_bf16", "F32", 600),
+                upscale("4x_IllustrationJaNai_V3detail_DAT2_28k_bf16", "BF16", 600),
                 level(),
                 resize(ResizeFilter::Icatmullrom),
                 writer(),
@@ -766,6 +766,11 @@ pub fn nodes_json(nodes: &[EditorPipelineNode]) -> String {
                         "is_own_model".into(),
                         matches!(model, ModelRef::Path(_)).into(),
                     );
+                    if let ModelRef::Named(name) = model
+                        && let Some(url) = model_download_url(name)
+                    {
+                        options.insert("model_url".into(), url.into());
+                    }
                     options.insert("dtype".into(), dtype.clone().into());
                     options.insert(
                         "tiler".into(),
@@ -974,6 +979,23 @@ pub fn nodes_json(nodes: &[EditorPipelineNode]) -> String {
         .unwrap_or_else(|_| "{\"nodes\": []}".to_string())
 }
 
+/// Download link for the models published in the reference catalogue. Model
+/// database entries outside this pinned set have no stable URL in the build.
+pub fn model_download_url(name: &str) -> Option<String> {
+    let extension = match name {
+        "2x_enhancr_da_smosr_v1" => "safetensors",
+        "4x_dwtp_ds_moesr_v2"
+        | "4x_wtp_MangaScale_GfisrV2"
+        | "4x_IllustrationJaNai_V3detail_DAT2_28k_bf16"
+        | "2x_MangaScaleV3"
+        | "4x_MangaScale_v1_mosr" => "tar.xz",
+        _ => return None,
+    };
+    Some(format!(
+        "https://bucket.yor.ovh/torch_models/{name}.{extension}"
+    ))
+}
+
 /// The config exactly as the runner receives it: no editor-only name,
 /// enabled/collapsed flags, and no null optional target scale.
 pub fn config_json(nodes: &[EditorPipelineNode]) -> String {
@@ -1017,10 +1039,8 @@ pub fn config_json(nodes: &[EditorPipelineNode]) -> String {
                 && !model.contains('/')
                 && !model.contains('\\')
             {
-                let url = if model == "2x_enhancr_da_smosr_v1" {
-                    format!("https://bucket.yor.ovh/torch_models/{model}.safetensors")
-                } else {
-                    format!("https://bucket.yor.ovh/torch_models/{model}.tar.xz")
+                let Some(url) = model_download_url(model) else {
+                    continue;
                 };
                 let uid = nodes.iter().find_map(|node| match &node.node {
                     EditorNode::Upscale {
@@ -1740,7 +1760,7 @@ mod tests {
         let heavy = StockPreset::ColorHeavy.nodes();
         assert!(matches!(
             &heavy[1].node,
-            EditorNode::Upscale { dtype, exact_tiler_size: 600, .. } if dtype == "F32"
+            EditorNode::Upscale { dtype, exact_tiler_size: 600, .. } if dtype == "BF16"
         ));
         let default = StockPreset::Default.nodes();
         assert!(matches!(
