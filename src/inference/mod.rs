@@ -217,6 +217,10 @@ pub struct ModelInfo {
     pub name: String,
     pub scale: u32,
     pub channels: u32,
+    /// Fixed input height/width of an exported model, if it has static spatial
+    /// dimensions. Dynamic exports leave both as `None`.
+    pub input_height: Option<u32>,
+    pub input_width: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -341,7 +345,7 @@ impl Upscaler {
         path: &Path,
         device: ActiveDevice,
     ) -> Result<Self, OpenError> {
-        let (name, scale, channels) = {
+        let (name, scale, channels, input_height, input_width) = {
             let metadata = session
                 .metadata()
                 .map_err(|error| OpenError::Metadata(error.to_string()))?;
@@ -374,7 +378,17 @@ impl Upscaler {
                 .and_then(|value| value.parse::<u32>().ok())
                 .or(input_channels)
                 .unwrap_or(3);
-            (name, scale, channels)
+            let (input_height, input_width) = match session.inputs().first() {
+                Some(outlet) => match outlet.dtype() {
+                    ort::value::ValueType::Tensor { shape, .. } if shape.len() == 4 => (
+                        (shape[2] > 0).then_some(shape[2] as u32),
+                        (shape[3] > 0).then_some(shape[3] as u32),
+                    ),
+                    _ => (None, None),
+                },
+                None => (None, None),
+            };
+            (name, scale, channels, input_height, input_width)
         };
         if channels != 3 {
             return Err(OpenError::UnsupportedChannels(channels));
@@ -385,6 +399,8 @@ impl Upscaler {
                 name,
                 scale,
                 channels,
+                input_height,
+                input_width,
             },
             device,
         })
@@ -399,6 +415,32 @@ impl Upscaler {
     }
 
     fn run_tile(&mut self, tile: &RgbImage) -> Result<(u32, u32, Vec<f32>), RunError> {
+        let (original_width, original_height) = tile.dimensions();
+        let mut padded_storage = None;
+        if let (Some(input_height), Some(input_width)) =
+            (self.info.input_height, self.info.input_width)
+        {
+            if original_height > input_height || original_width > input_width {
+                return Err(RunError::Backend {
+                    detail: format!(
+                        "tile {}x{} exceeds the model's fixed input {}x{}",
+                        original_width, original_height, input_width, input_height
+                    ),
+                });
+            }
+            if original_height != input_height || original_width != input_width {
+                let mut padded = RgbImage::new(input_width, input_height);
+                for y in 0..input_height {
+                    for x in 0..input_width {
+                        let source_x = x.min(original_width - 1);
+                        let source_y = y.min(original_height - 1);
+                        padded.put_pixel(x, y, *tile.get_pixel(source_x, source_y));
+                    }
+                }
+                padded_storage = Some(padded);
+            }
+        }
+        let tile = padded_storage.as_ref().unwrap_or(tile);
         let (width, height) = tile.dimensions();
         let mut input = vec![0.0f32; (width as usize) * (height as usize) * 3];
         let scale = self.info.scale;
@@ -471,6 +513,18 @@ impl Upscaler {
                     interleaved[(row + x) * 3 + channel] = data[channel_base + row + x];
                 }
             }
+        }
+        let crop_width = original_width * scale;
+        let crop_height = original_height * scale;
+        if crop_width != out_width || crop_height != out_height {
+            let mut cropped = vec![0.0f32; (crop_width as usize) * (crop_height as usize) * 3];
+            for y in 0..crop_height as usize {
+                let source = y * out_width as usize * 3;
+                let target = y * crop_width as usize * 3;
+                cropped[target..target + crop_width as usize * 3]
+                    .copy_from_slice(&interleaved[source..source + crop_width as usize * 3]);
+            }
+            return Ok((crop_width, crop_height, cropped));
         }
         Ok((out_width, out_height, interleaved))
     }
