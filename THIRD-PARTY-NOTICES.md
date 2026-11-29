@@ -43,8 +43,9 @@ applicable NVIDIA license texts and comply with those terms.
 
 ## ReLine
 
-MangaScale's editor layout, node definitions and stock preset values are derived
-from the MIT-licensed ReLine project.
+MangaScale's editor layout, node definitions, stock preset values and the node
+instruction guides under `src/instructions/` are derived from the MIT-licensed
+ReLine project. The guides are unmodified copies.
 
 Copyright 2025 rewaifu organization
 
