@@ -21,6 +21,9 @@ pub enum LanguageChoice {
 pub struct Settings {
     pub language: LanguageChoice,
     pub device: DeviceChoice,
+    /// ONNX is a compatibility path for existing presets. It is hidden and
+    /// unavailable unless the owner explicitly enables this experimental path.
+    pub beta_onnx: bool,
 }
 
 pub fn config_dir() -> PathBuf {
@@ -76,6 +79,7 @@ mod tests {
         let settings = Settings {
             language: LanguageChoice::Russian,
             device: DeviceChoice::Nvidia,
+            beta_onnx: true,
         };
         save_to(&path, &settings).unwrap();
         assert_eq!(load_from(&path).unwrap(), settings);
@@ -92,12 +96,14 @@ mod tests {
             &Settings {
                 language: LanguageChoice::English,
                 device: DeviceChoice::Cpu,
+                beta_onnx: false,
             },
         )
         .unwrap();
         let latest = Settings {
             language: LanguageChoice::Russian,
             device: DeviceChoice::Nvidia,
+            beta_onnx: false,
         };
         save_to(&path, &latest).unwrap();
         assert_eq!(load_from(&path).unwrap(), latest);

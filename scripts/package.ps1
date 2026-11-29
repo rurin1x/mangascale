@@ -1,5 +1,5 @@
 param(
-    [Parameter(Mandatory = $true)][ValidateSet('cpu', 'nvidia')][string]$Runtime,
+    [ValidateSet('base', 'cpu', 'nvidia')][string]$Runtime = 'base',
     [string]$Exe = 'target/release/mangascale.exe',
     [string]$OutDir = '.omp/dist',
     [switch]$NoZip
@@ -10,8 +10,7 @@ $ExePath = if ([System.IO.Path]::IsPathRooted($Exe)) { $Exe } else { Join-Path $
 if (-not (Test-Path $ExePath)) { throw "release executable not found: $ExePath" }
 $Stage = Join-Path $Repo (Join-Path $OutDir "MangaScale-$Runtime")
 if (Test-Path $Stage) { Remove-Item -Recurse -Force $Stage }
-$RuntimeDir = Join-Path $Stage 'runtime'
-New-Item -ItemType Directory -Path $RuntimeDir -Force | Out-Null
+New-Item -ItemType Directory -Path $Stage -Force | Out-Null
 Copy-Item $ExePath (Join-Path $Stage 'MangaScale.exe')
 Copy-Item (Join-Path $Repo 'LICENSE') $Stage
 Copy-Item (Join-Path $Repo 'THIRD-PARTY-NOTICES.md') $Stage
@@ -19,17 +18,22 @@ $Compat = Join-Path $Stage 'compat-host'
 New-Item -ItemType Directory -Path $Compat -Force | Out-Null
 Copy-Item (Join-Path $Repo 'compat-host/gfisr-reference.py') $Compat
 
-$SourceRuntime = Join-Path $Repo '.omp/runtime'
-if ($Runtime -eq 'cpu') {
-    Copy-Item (Join-Path $SourceRuntime 'onnxruntime.dll') $RuntimeDir
-} else {
+# The normal package contains no Python, PyTorch, ONNX Runtime or model
+# weights. Those are downloaded or imported separately from Downloads.
+# `cpu` and `nvidia` remain explicit Beta ONNX compatibility packages.
+if ($Runtime -ne 'base') {
+    $RuntimeDir = Join-Path $Stage 'runtime'
+    New-Item -ItemType Directory -Path $RuntimeDir -Force | Out-Null
+    $SourceRuntime = Join-Path $Repo '.omp/runtime'
     Copy-Item (Join-Path $SourceRuntime 'onnxruntime.dll') $RuntimeDir
     Copy-Item (Join-Path $SourceRuntime 'onnxruntime_providers_shared.dll') $RuntimeDir
-    Copy-Item (Join-Path $SourceRuntime 'onnxruntime_providers_cuda.dll') $RuntimeDir
-    foreach ($folder in 'cuda', 'cudnn') {
-        $dest = Join-Path $RuntimeDir $folder
-        New-Item -ItemType Directory -Path $dest -Force | Out-Null
-        Copy-Item (Join-Path $SourceRuntime "$folder/*.dll") $dest
+    if ($Runtime -eq 'nvidia') {
+        Copy-Item (Join-Path $SourceRuntime 'onnxruntime_providers_cuda.dll') $RuntimeDir
+        foreach ($folder in 'cuda', 'cudnn') {
+            $dest = Join-Path $RuntimeDir $folder
+            New-Item -ItemType Directory -Path $dest -Force | Out-Null
+            Copy-Item (Join-Path $SourceRuntime "$folder/*.dll") $dest
+        }
     }
 }
 

@@ -2,9 +2,12 @@
 //! translates input into these methods and paints the typed state it returns.
 
 pub mod batch;
+pub mod downloads;
 pub mod plugins;
 pub mod presets;
+pub mod runtimes;
 pub mod settings;
+pub mod updates;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1518,6 +1521,7 @@ mod tests {
         let settings = Settings {
             language: LanguageChoice::English,
             device: DeviceChoice::Cpu,
+            beta_onnx: true,
         };
         settings::save_to(&path, &settings).unwrap();
         assert_eq!(settings::load_from(&path).unwrap(), settings);

@@ -81,6 +81,9 @@ pub fn runtime_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("MANGASCALE_RUNTIME_DIR") {
         return PathBuf::from(dir);
     }
+    if let Some(runtime) = crate::app::runtimes::active_onnx_runtime() {
+        return runtime.root;
+    }
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|path| path.parent().map(Path::to_path_buf))
@@ -206,7 +209,7 @@ pub fn runtime_status() -> RuntimeStatus {
     }
 }
 
-/// ONNX models available in `dir`, sorted by display name.
+/// Inference models available in `dir`, sorted by display name.
 pub fn scan_models(dir: &Path) -> Vec<PathBuf> {
     let mut models: Vec<PathBuf> = std::fs::read_dir(dir)
         .into_iter()
@@ -216,7 +219,11 @@ pub fn scan_models(dir: &Path) -> Vec<PathBuf> {
         .filter(|path| {
             path.extension()
                 .and_then(|extension| extension.to_str())
-                .map(|extension| extension.eq_ignore_ascii_case("onnx"))
+                .map(|extension| {
+                    extension.eq_ignore_ascii_case("onnx")
+                        || extension.eq_ignore_ascii_case("pth")
+                        || extension.eq_ignore_ascii_case("safetensors")
+                })
                 .unwrap_or(false)
         })
         .collect();
@@ -331,22 +338,66 @@ impl Upscaler {
         preference: DeviceChoice,
         engine: EngineChoice,
     ) -> Result<Self, OpenError> {
+        Self::open_with_engine_dtype(path, preference, engine, "F32")
+    }
+
+    pub fn open_with_engine_dtype(
+        path: &Path,
+        preference: DeviceChoice,
+        engine: EngineChoice,
+        dtype: &str,
+    ) -> Result<Self, OpenError> {
+        Self::open_with_engine_tile(path, preference, engine, dtype, 896)
+    }
+
+    pub fn open_with_engine_tile(
+        path: &Path,
+        preference: DeviceChoice,
+        engine: EngineChoice,
+        dtype: &str,
+        tile: u32,
+    ) -> Result<Self, OpenError> {
         let device = match engine {
             EngineChoice::Auto => preference,
             EngineChoice::OnnxCuda | EngineChoice::PyTorchCuda => DeviceChoice::Nvidia,
             EngineChoice::OnnxCpu => DeviceChoice::Cpu,
         };
-        if matches!(engine, EngineChoice::Auto | EngineChoice::PyTorchCuda)
-            && let Some(reference) = reference::ReferenceUpscaler::open_if_enabled(path, device)?
-        {
-            return Ok(Self {
-                backend: Backend::Reference(reference),
+        let torch_checkpoint = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                extension.eq_ignore_ascii_case("pth")
+                    || extension.eq_ignore_ascii_case("safetensors")
             });
+        if matches!(engine, EngineChoice::Auto | EngineChoice::PyTorchCuda) {
+            if let Some(reference) = reference::ReferenceUpscaler::open(path, device, dtype, tile)?
+            {
+                return Ok(Self {
+                    backend: Backend::Reference(reference),
+                });
+            }
+            if engine == EngineChoice::PyTorchCuda || torch_checkpoint {
+                return Err(OpenError::Session {
+                    device,
+                    detail: if device == DeviceChoice::Cpu {
+                        "PyTorch models require NVIDIA CUDA in this build.".to_string()
+                    } else {
+                        "the managed PyTorch runtime is not installed. Open Downloads and install it."
+                            .to_string()
+                    },
+                });
+            }
         }
-        if engine == EngineChoice::PyTorchCuda {
+        if dtype != "F32" {
             return Err(OpenError::Session {
                 device,
-                detail: "PyTorch CUDA requires the optional GFISR runtime and checkpoint."
+                detail: format!("ONNX supports FP32 only in this build, got {dtype}"),
+            });
+        }
+        if !onnx_beta_enabled() {
+            return Err(OpenError::Session {
+                device,
+                detail: "ONNX is a beta compatibility path. Enable Beta ONNX in Settings."
                     .to_string(),
             });
         }
@@ -668,6 +719,12 @@ fn cuda_provider() -> ort::ep::ExecutionProviderDispatch {
         .with_device_id(0)
         .build()
         .error_on_failure()
+}
+
+fn onnx_beta_enabled() -> bool {
+    crate::app::settings::load_from(&crate::app::settings::settings_path())
+        .map(|settings| settings.beta_onnx)
+        .unwrap_or(false)
 }
 
 fn session_error(device: DeviceChoice, detail: String) -> OpenError {

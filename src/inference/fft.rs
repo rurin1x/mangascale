@@ -479,6 +479,9 @@ mod tests {
 
     #[test]
     fn custom_domain_registers() {
+        if super::super::runtime().is_err() {
+            return;
+        }
         let _ = domain();
     }
 
