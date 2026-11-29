@@ -776,7 +776,7 @@ pub fn nodes_json(nodes: &[EditorPipelineNode]) -> String {
                         "tiler".into(),
                         match tiler {
                             Tiler::Exact => "exact".into(),
-                            Tiler::Max => "max".to_string().into(),
+                            Tiler::Max => "no_tiling".to_string().into(),
                         },
                     );
                     options.insert("exact_tiler_size".into(), (*exact_tiler_size).into());
