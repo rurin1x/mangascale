@@ -21,7 +21,7 @@ and field.
 | `file_writer`             | Supported; PNG/JPEG, written via a temp file             |
 | `folder_writer`           | Supported; collision-safe names, PNG/JPEG                |
 | `level`, `cvt_color`, `sharp`, `halftone`, `noise`, `hyst_norm` | Not supported; reported per node and kept at their original position |
-| `download` / `unarchive` preprocess | Counted and reported, not executed            |
+| `unarchive` preprocess (`${path}.zip`) | ZIP only; extracted below the reader path  |
 | `dtype` other than `F32`, `target_scale` | Rejected with an actionable error   |
 
 Two fixtures drive the tests: `tests/fixtures/preset-file-pipeline.json` (the
@@ -161,6 +161,9 @@ today.
 
 ## Honest limits
 
+- ZIP extraction runs synchronously before a batch and accepts `${path}.zip`;
+  tar/7z/rar archives are not decoded. PSD postprocessing options round-trip but
+  composition is not implemented.
 - Folder batches are sequential; one image is decoded at a time and queue
   entries are processed in sorted path order. PNG and JPEG only. Output names
   are reserved at scan time; a batch item fails rather than replacing a file

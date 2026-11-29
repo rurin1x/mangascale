@@ -1306,14 +1306,17 @@ impl Workspace {
                 EditorNode::Reader {
                     unarchive: true, ..
                 } => {
-                    return Some(match self.locale {
-                        Locale::En => {
-                            "Archive extraction is not implemented in this build.".to_string()
-                        }
-                        Locale::Ru => {
-                            "Распаковка архивов не реализована в этой сборке.".to_string()
-                        }
-                    });
+                    let archive = archive_path(self.source.as_deref().unwrap_or(Path::new(".")));
+                    if !archive.is_file() {
+                        return Some(match self.locale {
+                            Locale::En => {
+                                format!("The reader expects an archive at {}.", archive.display())
+                            }
+                            Locale::Ru => {
+                                format!("Узел чтения ожидает архив {}.", archive.display())
+                            }
+                        });
+                    }
                 }
                 EditorNode::Upscale { dtype, .. } if dtype != "F32" => {
                     return Some(format!(
@@ -1382,6 +1385,29 @@ impl Workspace {
                 _ => None,
             })
             .unwrap_or(false);
+        let unarchive = self.nodes.iter().any(|node| {
+            matches!(
+                &node.node,
+                EditorNode::Reader {
+                    unarchive: true,
+                    ..
+                }
+            )
+        });
+        if unarchive {
+            self.push_log(format!("unarchive: {}", archive_path(&source).display()));
+            match unarchive_zip(&source) {
+                Ok(count) => self.push_log(format!("unarchive: {count} files")),
+                Err(error) => {
+                    self.notice = Some(match self.locale {
+                        Locale::En => format!("Archive extraction failed: {error}"),
+                        Locale::Ru => format!("Не удалось распаковать архив: {error}"),
+                    });
+                    cx.notify();
+                    return;
+                }
+            }
+        }
         let files = match self
             .source_file
             .clone()
@@ -1405,6 +1431,12 @@ impl Workspace {
                 return;
             }
         };
+        if self.source_preview.is_none()
+            && let Some(first) = files.first()
+        {
+            let first = first.clone();
+            self.load_source_preview(&first);
+        }
         self.runtime = inference::runtime_status();
         self.run_log.clear();
         let model_path = match resolve_model(&model, &self.models_dir) {
@@ -5199,6 +5231,56 @@ fn set_number(node: &mut EditorNode, field: NumField, text: &str) {
     }
 }
 
+fn archive_path(source: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.zip", source.display()))
+}
+
+/// Extract `${source}.zip` next to a folder reader. `enclosed_name` rejects
+/// absolute and parent-relative entries, and the size cap rejects zip bombs
+/// before the decode queue is built.
+fn unarchive_zip(source: &Path) -> Result<usize, String> {
+    const MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+    let archive = archive_path(source);
+    let file =
+        std::fs::File::open(&archive).map_err(|error| format!("{}: {error}", archive.display()))?;
+    let mut zip = zip::ZipArchive::new(file).map_err(|error| error.to_string())?;
+    let root = if source.is_file() {
+        source.parent().unwrap_or(Path::new(".")).to_path_buf()
+    } else {
+        source.to_path_buf()
+    };
+    std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+    let mut total = 0u64;
+    let mut count = 0usize;
+    for index in 0..zip.len() {
+        let mut entry = zip.by_index(index).map_err(|error| error.to_string())?;
+        let entry_name = entry
+            .name()
+            .map(|name| name.into_owned())
+            .unwrap_or_default();
+        let Some(relative) = entry.enclosed_name() else {
+            return Err(format!("unsafe archive entry: {entry_name}"));
+        };
+        total = total.saturating_add(entry.size());
+        if total > MAX_BYTES {
+            return Err("archive expands beyond 8 GiB".to_string());
+        }
+        let target = root.join(relative);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&target).map_err(|error| error.to_string())?;
+            continue;
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        let mut output = std::fs::File::create(&target)
+            .map_err(|error| format!("{}: {error}", target.display()))?;
+        std::io::copy(&mut entry, &mut output).map_err(|error| error.to_string())?;
+        count += 1;
+    }
+    Ok(count)
+}
+
 fn absolute_path(path: &Path) -> PathBuf {
     let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     #[cfg(windows)]
@@ -5742,3 +5824,57 @@ fn render_image(image: &image::RgbImage) -> Arc<gpui::RenderImage> {
 }
 
 fn _keep_imports(_: Issue, _: &Path) {}
+
+#[cfg(test)]
+mod archive_tests {
+    use super::*;
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    fn temp_root(label: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default();
+        std::env::temp_dir().join(format!("mangascale-{label}-{}-{stamp}", std::process::id()))
+    }
+
+    #[test]
+    fn unzips_images_below_the_reader_folder() {
+        let root = temp_root("unzip");
+        let source = root.join("raw");
+        std::fs::create_dir_all(&source).unwrap();
+        let archive = archive_path(&source);
+        let file = std::fs::File::create(&archive).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        writer
+            .start_file("nested/page.png", SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"not a real png").unwrap();
+        writer.finish().unwrap();
+        assert_eq!(unarchive_zip(&source).unwrap(), 1);
+        assert_eq!(
+            std::fs::read(source.join("nested/page.png")).unwrap(),
+            b"not a real png"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_a_parent_relative_archive_entry() {
+        let root = temp_root("zip-slip");
+        let source = root.join("raw");
+        std::fs::create_dir_all(&source).unwrap();
+        let archive = archive_path(&source);
+        let file = std::fs::File::create(&archive).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        writer
+            .start_file("../escape.png", SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"escape").unwrap();
+        writer.finish().unwrap();
+        assert!(unarchive_zip(&source).is_err());
+        assert!(!root.join("escape.png").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
