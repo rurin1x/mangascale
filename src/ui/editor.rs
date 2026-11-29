@@ -5513,21 +5513,31 @@ fn unarchive_zip(source: &Path) -> Result<usize, String> {
             count += 1;
         }
         std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
-        merge_extracted(&staging, &root)?;
+        let root_canonical = std::fs::canonicalize(&root).map_err(|error| error.to_string())?;
+        merge_extracted(&staging, &root, &root_canonical)?;
         Ok(())
     })();
     let _ = std::fs::remove_dir_all(&staging);
     result.map(|()| count)
 }
 
-fn merge_extracted(source: &Path, target: &Path) -> Result<(), String> {
+fn merge_extracted(source: &Path, target: &Path, root: &Path) -> Result<(), String> {
     for entry in std::fs::read_dir(source).map_err(|error| error.to_string())? {
         let entry = entry.map_err(|error| error.to_string())?;
         let from = entry.path();
         let to = target.join(entry.file_name());
+        if to.exists() {
+            let resolved = std::fs::canonicalize(&to).map_err(|error| error.to_string())?;
+            if !resolved.starts_with(root) {
+                return Err(format!(
+                    "refusing a link outside the reader folder: {}",
+                    to.display()
+                ));
+            }
+        }
         if from.is_dir() {
             std::fs::create_dir_all(&to).map_err(|error| error.to_string())?;
-            merge_extracted(&from, &to)?;
+            merge_extracted(&from, &to, root)?;
         } else {
             if to.exists() {
                 std::fs::remove_file(&to).map_err(|error| format!("{}: {error}", to.display()))?;
