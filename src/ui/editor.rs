@@ -449,6 +449,11 @@ struct Workspace {
     models: Vec<PathBuf>,
     runtime: inference::RuntimeStatus,
     panel: PanelTab,
+    panel_last_rendered: PanelTab,
+    panel_outgoing: Option<PanelTab>,
+    tab_epoch: u64,
+    slider_hover: Option<(u64, NumField)>,
+    slider_epoch: u64,
     show_left: bool,
     show_right: bool,
     left_width: f32,
@@ -566,6 +571,11 @@ impl Workspace {
             models: inference::scan_models(&models_dir),
             runtime: inference::runtime_status(),
             panel: PanelTab::Code,
+            panel_last_rendered: PanelTab::Code,
+            panel_outgoing: None,
+            tab_epoch: 0,
+            slider_hover: None,
+            slider_epoch: 0,
             show_left: false,
             show_right: true,
             left_width: SIDE_WIDTH,
@@ -3192,39 +3202,56 @@ impl Workspace {
                 continue;
             }
             let active = self.panel == *tab;
+            let leaving = !active && self.panel_outgoing == Some(*tab);
             let tab = *tab;
-            tabs.push(
-                div()
-                    .id(SharedString::from(format!("panel-{label}")))
-                    .px(px(10.))
-                    .py(px(4.))
-                    .rounded(px(8.))
-                    .cursor_pointer()
-                    .text_size(px(13.))
-                    .bg(rgb(if active {
-                        theme::SURFACE
-                    } else {
-                        theme::SURFACE_STRONG
-                    }))
-                    .border_1()
-                    .border_color(rgb(if active { theme::BORDER } else { 0x00000000 }))
-                    .text_color(rgb(theme::TEXT))
-                    .when(!active, |this| {
-                        this.hover(|style| {
-                            style
-                                .border_color(rgb(theme::BORDER))
-                                .bg(rgb(theme::SURFACE_RAISED))
-                        })
+            let base = div()
+                .id(SharedString::from(format!("panel-{label}")))
+                .px(px(10.))
+                .py(px(4.))
+                .rounded(px(8.))
+                .cursor_pointer()
+                .text_size(px(13.))
+                .bg(rgb(if active {
+                    theme::SURFACE
+                } else {
+                    theme::SURFACE_STRONG
+                }))
+                .border_1()
+                .border_color(rgb(if active { theme::BORDER } else { 0x00000000 }))
+                .text_color(rgb(theme::TEXT))
+                .when(!active && !leaving, |this| {
+                    this.hover(|style| {
+                        style
+                            .border_color(rgb(theme::BORDER))
+                            .bg(rgb(theme::SURFACE_RAISED))
                     })
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.finish_inline_edit(cx);
-                        this.dismiss_overlays();
-                        this.panel = tab;
-                        cx.notify();
-                    }))
-                    .child(*label)
-                    .into_any_element(),
-            );
+                })
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.finish_inline_edit(cx);
+                    this.dismiss_overlays();
+                    this.panel = tab;
+                    cx.notify();
+                }))
+                .child(*label);
+            let tab_element = if self.tab_epoch > 0 && (active || leaving) {
+                let inactive_bg = rgb(theme::SURFACE_STRONG);
+                let active_bg = rgb(theme::SURFACE);
+                let inactive_border = rgba(0x00000000);
+                let active_border = rgb(theme::BORDER);
+                base.with_animation(
+                    SharedString::from(format!("tab-{index}-{}-{}", self.tab_epoch, active)),
+                    Animation::new(Duration::from_millis(120)).with_easing(ease_in_out),
+                    move |tab, delta| {
+                        let progress = if active { delta } else { 1.0 - delta };
+                        tab.bg(mix_color(inactive_bg, active_bg, progress))
+                            .border_color(mix_color(inactive_border, active_border, progress))
+                    },
+                )
+                .into_any_element()
+            } else {
+                base.into_any_element()
+            };
+            tabs.push(tab_element);
         }
         if show_menu {
             tabs.push(div().flex_1().into_any_element());
@@ -4937,6 +4964,10 @@ impl Workspace {
         const SEGMENTS: usize = 100;
         let current = value.parse::<f32>().unwrap_or(minimum);
         let fraction = ((current - minimum) / (maximum - minimum)).clamp(0.0, 1.0);
+        let hovered = self.slider_hover == Some((id, field));
+        let halo_epoch = self.slider_epoch;
+        let workspace = cx.entity().downgrade();
+        let thumb_id = SharedString::from(format!("slider-thumb-{id}-{field:?}"));
         let mut hits = Vec::new();
         for index in 0..SEGMENTS {
             let next = minimum + (maximum - minimum) * (index as f32 + 0.5) / SEGMENTS as f32;
@@ -4998,6 +5029,16 @@ impl Workspace {
                             .child(
                                 div()
                                     .absolute()
+                                    .left(px(0.))
+                                    .right(px(0.))
+                                    .top(px(0.))
+                                    .h_full()
+                                    .flex()
+                                    .children(hits),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
                                     .left(relative(fraction))
                                     .top(px(2.))
                                     .w(px(0.))
@@ -5005,23 +5046,54 @@ impl Workspace {
                                     .justify_center()
                                     .child(
                                         div()
+                                            .absolute()
+                                            .left(px(-11.))
+                                            .top(px(-4.))
+                                            .with_animation(
+                                                SharedString::from(format!(
+                                                    "slider-halo-{id}-{field:?}-{hovered}-{halo_epoch}"
+                                                )),
+                                                Animation::new(Duration::from_millis(120))
+                                                    .with_easing(ease_in_out),
+                                                move |halo, delta| {
+                                                    let progress = if hovered {
+                                                        delta
+                                                    } else {
+                                                        1.0 - delta
+                                                    };
+                                                    let alpha = (progress * 56.0).round() as u32;
+                                                    halo.size(px(22.))
+                                                        .rounded_full()
+                                                        .bg(rgba(
+                                                            (theme::PRIMARY << 8) | alpha,
+                                                        ))
+                                                },
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(thumb_id)
                                             .size(px(14.))
                                             .flex_shrink_0()
                                             .rounded_full()
                                             .border_2()
                                             .border_color(rgb(theme::PRIMARY))
-                                            .bg(rgb(theme::SURFACE_STRONG)),
+                                            .bg(rgb(theme::SURFACE_STRONG))
+                                            .on_hover(move |hovered, _, cx| {
+                                                let next = hovered.then_some((id, field));
+                                                workspace
+                                                    .update(cx, |this, cx| {
+                                                        if this.slider_hover != next {
+                                                            this.slider_hover = next;
+                                                            this.slider_epoch = this
+                                                                .slider_epoch
+                                                                .wrapping_add(1);
+                                                            cx.notify();
+                                                        }
+                                                    })
+                                                    .ok();
+                                            }),
                                     ),
-                            )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left(px(0.))
-                                    .right(px(0.))
-                                    .top(px(0.))
-                                    .h_full()
-                                    .flex()
-                                    .children(hits),
                             ),
                     )
                     .child(
@@ -7601,6 +7673,11 @@ impl gpui::Focusable for Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.panel != self.panel_last_rendered {
+            self.panel_outgoing = Some(self.panel_last_rendered);
+            self.panel_last_rendered = self.panel;
+            self.tab_epoch = self.tab_epoch.wrapping_add(1);
+        }
         div()
             .flex()
             .flex_col()
