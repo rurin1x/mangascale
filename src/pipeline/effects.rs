@@ -325,46 +325,141 @@ fn canny(values: &[u8], width: u32, height: u32, low: f32, high: f32) -> Vec<boo
 }
 
 pub fn screentone(frame: &mut Frame, options: &ScreentoneOptions) {
-    if frame.channels > 1 {
-        *frame = to_gray(frame);
-    }
-    let dot_size = options.dot_size.first().copied().unwrap_or(7).clamp(2, 128);
-    let angle = options.angle.first().copied().unwrap_or(0.0);
     let scale = options.ssaa_scale.unwrap_or(1.0).clamp(1.0, 16.0);
+    match options.mode.as_str() {
+        "rgb" => {
+            let rgb = to_rgb(frame);
+            let mut channels = Vec::with_capacity(3);
+            for channel in 0..3 {
+                let plane: Vec<f32> = rgb
+                    .data
+                    .chunks_exact(3)
+                    .map(|pixel| pixel[channel])
+                    .collect();
+                channels.push(screentone_plane(
+                    &plane, rgb.width, rgb.height, options, channel, scale, false,
+                ));
+            }
+            let mut data = Vec::with_capacity(rgb.pixel_count() * 3);
+            for pixel in 0..rgb.pixel_count() {
+                data.extend([
+                    channels[0].data[pixel],
+                    channels[1].data[pixel],
+                    channels[2].data[pixel],
+                ]);
+            }
+            *frame = Frame::new(rgb.width, rgb.height, 3, data);
+        }
+        "hsv" => {
+            let rgb = to_rgb(frame);
+            let mut data = Vec::with_capacity(rgb.pixel_count() * 3);
+            for pixel in rgb.data.chunks_exact(3) {
+                data.extend(rgb_to_hsv(pixel[0], pixel[1], pixel[2]));
+            }
+            let value: Vec<f32> = data.chunks_exact(3).map(|pixel| pixel[2]).collect();
+            let halftoned =
+                screentone_plane(&value, rgb.width, rgb.height, options, 0, scale, true);
+            for (pixel, value) in data.chunks_exact_mut(3).zip(halftoned.data.iter().copied()) {
+                pixel[2] = value;
+            }
+            let mut out = Vec::with_capacity(rgb.pixel_count() * 3);
+            for pixel in data.chunks_exact(3) {
+                out.extend(hsv_to_rgb(pixel[0], pixel[1], pixel[2]));
+            }
+            *frame = Frame::new(rgb.width, rgb.height, 3, out);
+        }
+        "cmyk" => {
+            let rgb = to_rgb(frame);
+            let mut cmyk = Vec::with_capacity(rgb.pixel_count() * 4);
+            for pixel in rgb.data.chunks_exact(3) {
+                cmyk.extend(rgb_to_cmyk(pixel[0], pixel[1], pixel[2]));
+            }
+            let mut channels = Vec::with_capacity(4);
+            for channel in 0..4 {
+                let plane: Vec<f32> = cmyk.chunks_exact(4).map(|pixel| pixel[channel]).collect();
+                channels.push(screentone_plane(
+                    &plane, rgb.width, rgb.height, options, channel, scale, false,
+                ));
+            }
+            let mut out = Vec::with_capacity(rgb.pixel_count() * 3);
+            for pixel in 0..rgb.pixel_count() {
+                out.extend(cmyk_to_rgb(
+                    channels[0].data[pixel],
+                    channels[1].data[pixel],
+                    channels[2].data[pixel],
+                    channels[3].data[pixel],
+                ));
+            }
+            *frame = Frame::new(rgb.width, rgb.height, 3, out);
+        }
+        _ => {
+            let gray = if frame.channels > 1 {
+                to_gray(frame)
+            } else {
+                frame.clone()
+            };
+            let screened =
+                screentone_plane(&gray.data, gray.width, gray.height, options, 0, scale, true);
+            *frame = screened;
+        }
+    }
+}
+
+fn screentone_plane(
+    data: &[f32],
+    width: u32,
+    height: u32,
+    options: &ScreentoneOptions,
+    channel: usize,
+    scale: f32,
+    bias_coordinates: bool,
+) -> Frame {
+    let dot_size = options
+        .dot_size
+        .get(channel % options.dot_size.len().max(1))
+        .copied()
+        .unwrap_or(7)
+        .clamp(2, 128);
+    let angle = options
+        .angle
+        .get(channel % options.angle.len().max(1))
+        .copied()
+        .unwrap_or(0.0);
     let dot_type = options
         .dot_type
-        .first()
+        .get(channel % options.dot_type.len().max(1))
         .map(String::as_str)
         .unwrap_or("circle");
-    // The reference screentone path is always the SSAA rotated variant when
-    // both an angle and a scale are present, which is the stock configuration.
-    let dot_size = dot_size as usize;
     let effective = if options.disable_auto_dot {
-        dot_size
+        dot_size as usize
     } else {
         (dot_size as f32 * scale).round() as usize
     };
     let matrix = dot_matrix(effective, dot_type);
     let double = effective * 2;
-    let high_w = (frame.width as f32 * scale) as usize;
-    let high_h = (frame.height as f32 * scale) as usize;
+    let high_w = (width as f32 * scale) as usize;
+    let high_h = (height as f32 * scale) as usize;
     let cos = angle.to_radians().cos();
     let sin = angle.to_radians().sin();
-    let cx = high_w as f32 / 2.0;
-    let cy = high_h as f32 / 2.0;
+    // PEPELINE's multi-channel SSAA path passes its half-size centre into a
+    // helper that halves it again; the single-channel path does not. Keep the
+    // observable geometry of each path rather than "fixing" the reference.
+    let center_divisor = if bias_coordinates { 2.0 } else { 4.0 };
+    let cx = high_w as f32 / center_divisor;
+    let cy = high_h as f32 / center_divisor;
     let mut high = vec![0.0f32; high_w * high_h];
     let x_tab: Vec<usize> = (0..high_w)
-        .map(|x| ((x as f32 / scale).floor() as usize).min(frame.width as usize - 1))
+        .map(|x| ((x as f32 / scale).floor() as usize).min(width as usize - 1))
         .collect();
     let y_tab: Vec<usize> = (0..high_h)
-        .map(|y| ((y as f32 / scale).floor() as usize).min(frame.height as usize - 1))
+        .map(|y| ((y as f32 / scale).floor() as usize).min(height as usize - 1))
         .collect();
-    let bias = effective / 2;
+    let bias = if bias_coordinates { effective / 2 } else { 0 };
     for ly in 0..high_h {
         let y = y_tab[ly];
         for lx in 0..high_w {
             let x = x_tab[lx];
-            let source = frame.data[y * frame.width as usize + x];
+            let source = data[y * width as usize + x];
             let dx = lx as f32 + bias as f32 - cx;
             let dy = ly as f32 + bias as f32 - cy;
             let rx = cos * dx - sin * dy + cx;
@@ -379,8 +474,81 @@ pub fn screentone(frame: &mut Frame, options: &ScreentoneOptions) {
         }
     }
     let image = Frame::new(high_w as u32, high_h as u32, 1, high);
-    let resized = ops::resize(&image, frame.width, frame.height, options.ssaa_filter);
-    *frame = resized;
+    ops::resize(&image, width, height, options.ssaa_filter)
+}
+
+fn to_rgb(frame: &Frame) -> Frame {
+    if frame.channels == 3 {
+        return frame.clone();
+    }
+    let mut data = Vec::with_capacity(frame.pixel_count() * 3);
+    for index in 0..frame.pixel_count() {
+        let value = frame.component(index, 0);
+        data.extend([value, value, value]);
+    }
+    Frame::new(frame.width, frame.height, 3, data)
+}
+
+fn rgb_to_hsv(r: f32, g: f32, b: f32) -> [f32; 3] {
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let delta = max - min;
+    let hue = if delta <= f32::EPSILON {
+        0.0
+    } else if max == r {
+        ((g - b) / delta).rem_euclid(6.0) * 60.0
+    } else if max == g {
+        ((b - r) / delta + 2.0) * 60.0
+    } else {
+        ((r - g) / delta + 4.0) * 60.0
+    };
+    let saturation = if max <= f32::EPSILON {
+        0.0
+    } else {
+        delta / max
+    };
+    [hue, saturation, max]
+}
+
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
+    if s <= f32::EPSILON {
+        return [v, v, v];
+    }
+    let sector = (h / 60.0).rem_euclid(6.0);
+    let chroma = v * s;
+    let x = chroma * (1.0 - (sector.rem_euclid(2.0) - 1.0).abs());
+    let (r, g, b) = match sector as u32 {
+        0 => (chroma, x, 0.0),
+        1 => (x, chroma, 0.0),
+        2 => (0.0, chroma, x),
+        3 => (0.0, x, chroma),
+        4 => (x, 0.0, chroma),
+        _ => (chroma, 0.0, x),
+    };
+    let m = v - chroma;
+    [r + m, g + m, b + m]
+}
+
+fn rgb_to_cmyk(r: f32, g: f32, b: f32) -> [f32; 4] {
+    let k = 1.0 - r.max(g).max(b);
+    if k >= 1.0 {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    let scale = 1.0 - k;
+    [
+        (1.0 - r - k) / scale,
+        (1.0 - g - k) / scale,
+        (1.0 - b - k) / scale,
+        k,
+    ]
+}
+
+fn cmyk_to_rgb(c: f32, m: f32, y: f32, k: f32) -> [f32; 3] {
+    [
+        (1.0 - c) * (1.0 - k),
+        (1.0 - m) * (1.0 - k),
+        (1.0 - y) * (1.0 - k),
+    ]
 }
 
 fn wrap_index(value: i32, size: usize) -> usize {
@@ -506,6 +674,39 @@ mod tests {
     use super::*;
     use crate::pipeline::frame::Frame;
     use crate::pipeline::parity::ResizeFilter;
+
+    #[test]
+    fn colour_screentone_modes_keep_their_channel_shapes() {
+        let data: Vec<f32> = (0..(32 * 24 * 3))
+            .map(|index| (index % 251) as f32 / 250.0)
+            .collect();
+        for mode in ["rgb", "hsv", "cmyk"] {
+            let mut frame = Frame::new(32, 24, 3, data.clone());
+            screentone(
+                &mut frame,
+                &ScreentoneOptions {
+                    mode: mode.into(),
+                    dot_size: vec![5, 6, 7, 8],
+                    angle: vec![0.0, 15.0, 30.0, 45.0],
+                    dot_type: vec![
+                        "circle".into(),
+                        "line".into(),
+                        "cross".into(),
+                        "ellipse".into(),
+                    ],
+                    ssaa_scale: Some(2.0),
+                    ssaa_filter: ResizeFilter::Shamming4,
+                    disable_auto_dot: false,
+                },
+            );
+            assert_eq!(
+                (frame.width, frame.height, frame.channels),
+                (32, 24, 3),
+                "{mode}"
+            );
+            assert!(frame.data.iter().all(|value| (0.0..=1.0).contains(value)));
+        }
+    }
 
     #[test]
     fn screentone_is_binary_and_keeps_the_canvas() {
