@@ -343,7 +343,7 @@ impl Workspace {
             models_dir: models_dir.clone(),
             models: inference::scan_models(&models_dir),
             runtime: inference::runtime_status(),
-            panel: PanelTab::Code,
+            panel: PanelTab::Instructions,
             add_menu: false,
             show_left: false,
             show_right: true,
@@ -1643,6 +1643,48 @@ impl Workspace {
                         .child(notice),
                 )
             })
+            .into_any_element()
+    }
+
+    fn code_column(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.t();
+        let preset = preset_labels(self.preset, self.locale).0;
+        div()
+            .flex()
+            .flex_col()
+            .w(px(270.))
+            .flex_shrink_0()
+            .gap(px(8.))
+            .bg(rgb(theme::SURFACE))
+            .border_1()
+            .border_color(rgb(theme::BORDER))
+            .rounded_lg()
+            .p(px(10.))
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(t.tab_code),
+                    )
+                    .child(div().flex_1())
+                    .child(div().text_xs().text_color(rgb(theme::MUTED)).child(preset)),
+            )
+            .child(
+                div()
+                    .id("code-column-scroll")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .child(self.code_panel(cx)),
+            )
             .into_any_element()
     }
 
@@ -3267,6 +3309,7 @@ impl Render for Workspace {
                             .child(self.splitter(true, cx))
                     })
                     .child(self.center_column(cx))
+                    .child(self.code_column(cx))
                     .when(self.show_right, |this| {
                         this.child(self.splitter(false, cx))
                             .child(self.right_column(cx))
