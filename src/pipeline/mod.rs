@@ -3,6 +3,10 @@
 //! This module must stay usable without a window: the app and the tests drive
 //! it through plain values. Neural upscaling lives behind [`UpscaleBackend`].
 
+pub mod effects;
+pub mod frame;
+pub mod ops;
+pub mod parity;
 pub mod preset;
 
 use std::fs::{File, OpenOptions};
@@ -15,7 +19,7 @@ use image::imageops::FilterType;
 use image::{ImageEncoder, RgbImage};
 
 /// Largest result this build allocates, checked before a resize or upscale.
-pub const MAX_IMAGE_PIXELS: u64 = 40_000_000;
+pub const MAX_IMAGE_PIXELS: u64 = 100_000_000;
 /// Fixed overlap used by the reference tiler between neighbouring tiles.
 pub const TILE_OVERLAP: u32 = 32;
 /// Tile size the editor starts with, matching the reference default.
@@ -166,6 +170,11 @@ pub enum Issue {
     InvalidResize(u32),
     SourceEmpty,
     OutputNotFolder(PathBuf),
+    UnsupportedOption {
+        node: u64,
+        field: &'static str,
+        value: String,
+    },
 }
 
 /// Everything that stops a run before or during processing.

@@ -1,8 +1,10 @@
 //! The native MangaScale editor: three panes over one dark surface — the node
 //! list, the preview with run controls, and the live inspector.
 
+mod editor;
 pub mod i18n;
 mod theme;
+pub use editor::run as run_editor;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

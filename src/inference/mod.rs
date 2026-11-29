@@ -237,6 +237,28 @@ impl From<RuntimeError> for OpenError {
     }
 }
 
+impl std::fmt::Display for OpenError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Runtime(error) => error.fmt(formatter),
+            Self::MissingFile(path) => write!(formatter, "model not found: {}", path.display()),
+            Self::UnsupportedChannels(channels) => {
+                write!(
+                    formatter,
+                    "model has unsupported input channels: {channels}"
+                )
+            }
+            Self::Session { device, detail } => {
+                write!(
+                    formatter,
+                    "could not open the model on {device:?}: {detail}"
+                )
+            }
+            Self::Metadata(detail) => write!(formatter, "model metadata error: {detail}"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActiveDevice {
     Cuda,
