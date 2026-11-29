@@ -338,6 +338,8 @@ struct Workspace {
     preview_drag: Option<(f32, f32, f32, f32)>,
     preview_before: bool,
     plugin_pending: bool,
+    extracting: bool,
+    unarchive_done: Option<PathBuf>,
     notice: Option<String>,
     settings_error: Option<String>,
     run_log: VecDeque<String>,
@@ -417,6 +419,8 @@ impl Workspace {
             preview_drag: None,
             preview_before: false,
             plugin_pending: false,
+            extracting: false,
+            unarchive_done: None,
             notice: None,
             run_log: VecDeque::new(),
             settings_error,
@@ -474,6 +478,12 @@ impl Workspace {
     }
 
     fn begin_edit(&mut self, editing: Editing, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing.as_ref() == Some(&editing) {
+            window.focus(&self.focus);
+            cx.notify();
+            return;
+        }
+        self.finish_inline_edit(cx);
         if let Some(value) = self.value_for(&editing) {
             self.edit_value(editing, value, window, cx);
         }
@@ -586,10 +596,7 @@ impl Workspace {
     }
 
     fn finish_inline_edit(&mut self, cx: &mut Context<Self>) {
-        if matches!(
-            self.editing,
-            Some(Editing::Code) | Some(Editing::AddSearch) | None
-        ) {
+        if matches!(self.editing, Some(Editing::AddSearch) | None) {
             return;
         }
         self.commit_edit(cx);
@@ -649,6 +656,7 @@ impl Workspace {
                     *target = Some(path.clone());
                     *folder = path.is_dir();
                 }
+                self.unarchive_done = None;
                 if path.is_file() {
                     self.source = path.parent().map(Path::to_path_buf);
                     self.source_file = Some(path.clone());
@@ -700,6 +708,7 @@ impl Workspace {
     }
 
     fn select(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.finish_inline_edit(cx);
         self.selected = Some(id);
         cx.notify();
     }
@@ -1048,6 +1057,7 @@ impl Workspace {
     }
 
     fn adjust_number(&mut self, id: u64, field: NumField, delta: i32, cx: &mut Context<Self>) {
+        self.finish_inline_edit(cx);
         if let Some(node) = self.nodes.iter_mut().find(|node| node.id == id) {
             let step = |v: &mut f32, amount: f32| {
                 *v = (*v + amount).max(0.0);
@@ -1169,8 +1179,10 @@ impl Workspace {
 
     fn choose_source(&mut self, cx: &mut Context<Self>) {
         if let Some(path) = super::pick_folder_dialog(self.t().pick_folder) {
+            self.unarchive_done = None;
             self.source = Some(path);
             self.source_file = None;
+            self.unarchive_done = None;
             self.sync_paths();
             self.result = None;
             self.source_preview = None;
@@ -1223,10 +1235,21 @@ impl Workspace {
     }
 
     fn adopt_imported_paths(&mut self) {
-        if let Some(path) = self.nodes.iter().find_map(|node| match &node.node {
-            EditorNode::Reader { path, .. } => path.clone(),
-            _ => None,
-        }) {
+        if let Some(path) = self
+            .nodes
+            .iter()
+            .filter(|node| node.enabled)
+            .find_map(|node| match &node.node {
+                EditorNode::Reader { path, .. } => path.clone(),
+                _ => None,
+            })
+            .or_else(|| {
+                self.nodes.iter().find_map(|node| match &node.node {
+                    EditorNode::Reader { path, .. } => path.clone(),
+                    _ => None,
+                })
+            })
+        {
             if path.is_file() {
                 self.source = path.parent().map(Path::to_path_buf);
                 self.source_file = Some(path);
@@ -1235,10 +1258,23 @@ impl Workspace {
                 self.source_file = None;
             }
         }
-        if let Some((path, folder)) = self.nodes.iter().find_map(|node| match &node.node {
-            EditorNode::Writer { path, folder, .. } => path.clone().map(|path| (path, *folder)),
-            _ => None,
-        }) {
+        if let Some((path, folder)) = self
+            .nodes
+            .iter()
+            .filter(|node| node.enabled)
+            .find_map(|node| match &node.node {
+                EditorNode::Writer { path, folder, .. } => path.clone().map(|path| (path, *folder)),
+                _ => None,
+            })
+            .or_else(|| {
+                self.nodes.iter().find_map(|node| match &node.node {
+                    EditorNode::Writer { path, folder, .. } => {
+                        path.clone().map(|path| (path, *folder))
+                    }
+                    _ => None,
+                })
+            })
+        {
             self.output = if folder || path.is_dir() {
                 Some(path)
             } else {
@@ -1266,11 +1302,29 @@ impl Workspace {
                     Locale::Ru => "Папки источников и вывода должны различаться.".to_string(),
                 });
             }
+            let source_abs = std::fs::canonicalize(source)
+                .unwrap_or_else(|_| std::path::absolute(source).unwrap_or_else(|_| source.clone()));
+            let output_abs = std::fs::canonicalize(output)
+                .unwrap_or_else(|_| std::path::absolute(output).unwrap_or_else(|_| output.clone()));
+            if output_abs.starts_with(&source_abs) {
+                return Some(match self.locale {
+                    Locale::En => {
+                        "The output folder must not be inside the source folder.".to_string()
+                    }
+                    Locale::Ru => {
+                        "Папка вывода не должна находиться внутри папки источника.".to_string()
+                    }
+                });
+            }
         }
-        let model = self.nodes.iter().find_map(|node| match &node.node {
-            EditorNode::Upscale { model, .. } => Some(model.clone()),
-            _ => None,
-        });
+        let model = self
+            .nodes
+            .iter()
+            .filter(|node| node.enabled)
+            .find_map(|node| match &node.node {
+                EditorNode::Upscale { model, .. } => Some(model.clone()),
+                _ => None,
+            });
         if let Some(model) = model
             && resolve_model(&model, &self.models_dir).is_none()
         {
@@ -1366,7 +1420,7 @@ impl Workspace {
     }
 
     fn start_run(&mut self, cx: &mut Context<Self>) {
-        if self.running.is_some() || self.plugin_pending {
+        if self.running.is_some() || self.plugin_pending || self.extracting {
             return;
         }
         let Some(source) = self.source.clone() else {
@@ -1385,10 +1439,15 @@ impl Workspace {
             cx.notify();
             return;
         }
-        let Some(model) = self.nodes.iter().find_map(|node| match &node.node {
-            EditorNode::Upscale { model, .. } => Some(model.clone()),
-            _ => None,
-        }) else {
+        let Some(model) =
+            self.nodes
+                .iter()
+                .filter(|node| node.enabled)
+                .find_map(|node| match &node.node {
+                    EditorNode::Upscale { model, .. } => Some(model.clone()),
+                    _ => None,
+                })
+        else {
             self.notice = Some(self.t().run_no_model.to_string());
             cx.notify();
             return;
@@ -1396,34 +1455,65 @@ impl Workspace {
         let recursive = self
             .nodes
             .iter()
+            .filter(|node| node.enabled)
             .find_map(|node| match &node.node {
                 EditorNode::Reader { recursive, .. } => Some(*recursive),
                 _ => None,
             })
             .unwrap_or(false);
         self.run_log.clear();
+        self.preview_zoom = 1.0;
+        self.preview_pan = (0.0, 0.0);
+        self.preview_before = false;
         let unarchive = self.nodes.iter().any(|node| {
-            matches!(
-                &node.node,
-                EditorNode::Reader {
-                    unarchive: true,
-                    ..
-                }
-            )
+            node.enabled
+                && matches!(
+                    &node.node,
+                    EditorNode::Reader {
+                        unarchive: true,
+                        ..
+                    }
+                )
         });
-        if unarchive {
+        if unarchive && self.unarchive_done.as_deref() != Some(source.as_path()) {
+            self.run_log.clear();
             self.push_log(format!("unarchive: {}", archive_path(&source).display()));
-            match unarchive_zip(&source) {
-                Ok(count) => self.push_log(format!("unarchive: {count} files")),
-                Err(error) => {
-                    self.notice = Some(match self.locale {
-                        Locale::En => format!("Archive extraction failed: {error}"),
-                        Locale::Ru => format!("Не удалось распаковать архив: {error}"),
-                    });
+            self.extracting = true;
+            self.notice = Some(match self.locale {
+                Locale::En => "Extracting the source archive…".to_string(),
+                Locale::Ru => "Распаковка архива источника…".to_string(),
+            });
+            cx.notify();
+            let path = source.clone();
+            let task = cx.background_spawn(async move { unarchive_zip(&path) });
+            cx.spawn(async move |this, cx| {
+                let result = task.await;
+                this.update(cx, |workspace, cx| {
+                    workspace.extracting = false;
+                    match result {
+                        Ok(count) => {
+                            workspace.unarchive_done = Some(source);
+                            workspace.push_log(format!("unarchive: {count} files"));
+                            workspace.notice = None;
+                            workspace.start_run(cx);
+                        }
+                        Err(error) => {
+                            workspace.notice = Some(match workspace.locale {
+                                Locale::En => {
+                                    format!("Archive extraction failed: {error}")
+                                }
+                                Locale::Ru => {
+                                    format!("Не удалось распаковать архив: {error}")
+                                }
+                            });
+                        }
+                    }
                     cx.notify();
-                    return;
-                }
-            }
+                })
+                .ok();
+            })
+            .detach();
+            return;
         }
         let files = match self
             .source_file
@@ -1466,6 +1556,7 @@ impl Workspace {
         let nodes = self.nodes.clone();
         let mode = nodes
             .iter()
+            .filter(|node| node.enabled)
             .find_map(|node| match &node.node {
                 EditorNode::Reader { mode, .. } => Some(mode.clone()),
                 _ => None,
@@ -4297,6 +4388,9 @@ impl Workspace {
             .child(button("−".to_string(), "zoom-out").on_click(cx.listener(
                 |this, _: &ClickEvent, _, cx| {
                     this.preview_zoom = (this.preview_zoom / 1.25).clamp(0.25, 8.0);
+                    if this.preview_zoom <= 1.0 {
+                        this.preview_pan = (0.0, 0.0);
+                    }
                     cx.notify();
                 },
             )))
@@ -4312,6 +4406,9 @@ impl Workspace {
             .child(button("+".to_string(), "zoom-in").on_click(cx.listener(
                 |this, _: &ClickEvent, _, cx| {
                     this.preview_zoom = (this.preview_zoom * 1.25).clamp(0.25, 8.0);
+                    if this.preview_zoom <= 1.0 {
+                        this.preview_pan = (0.0, 0.0);
+                    }
                     cx.notify();
                 },
             )))
@@ -4414,7 +4511,7 @@ impl Workspace {
                                         .clamp(0.25, 8.0);
                                     if (next - this.preview_zoom).abs() > 0.001 {
                                         this.preview_zoom = next;
-                                        if (next - 1.0).abs() < 0.001 {
+                                        if next <= 1.000_1 {
                                             this.preview_pan = (0.0, 0.0);
                                         }
                                         cx.notify();
@@ -5146,6 +5243,7 @@ impl Render for Workspace {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                    this.preview_drag = None;
                     this.end_resize(event, window, cx)
                 }),
             )
@@ -5263,63 +5361,83 @@ fn set_number(node: &mut EditorNode, field: NumField, text: &str) {
                 exact_tiler_size, ..
             },
             NumField::TileSize,
-        ) => *exact_tiler_size = value.clamp(64.0, 4096.0) as u32,
+        ) => *exact_tiler_size = value.clamp(0.0, 8192.0) as u32,
         (EditorNode::Upscale { target_scale, .. }, NumField::TargetScale) => {
-            *target_scale = (value > 0.0).then_some(value.clamp(0.25, 8.0))
+            *target_scale = (value > 0.0).then_some(value.clamp(1.0, 8.0))
         }
-        (EditorNode::Sharp { low_input, .. }, NumField::LowInput) => *low_input = value,
-        (EditorNode::Sharp { high_input, .. }, NumField::HighInput) => *high_input = value,
-        (EditorNode::Sharp { gamma, .. }, NumField::Gamma) => *gamma = value.max(0.01),
+        (EditorNode::Sharp { low_input, .. }, NumField::LowInput) => {
+            *low_input = value.clamp(0.0, 255.0)
+        }
+        (EditorNode::Sharp { high_input, .. }, NumField::HighInput) => {
+            *high_input = value.clamp(0.0, 255.0)
+        }
+        (EditorNode::Sharp { gamma, .. }, NumField::Gamma) => *gamma = value.clamp(0.1, 10.0),
         (EditorNode::Sharp { diapason_white, .. }, NumField::DiapasonWhite) => {
-            *diapason_white = value
+            *diapason_white = value.clamp(-1.0, 255.0)
         }
         (EditorNode::Sharp { diapason_black, .. }, NumField::DiapasonBlack) => {
-            *diapason_black = value
+            *diapason_black = value.clamp(-1.0, 255.0)
         }
         (EditorNode::Screentone { dot_size, .. }, NumField::DotSizeAt(index)) => {
             let index = index as usize;
             if dot_size.len() <= index {
                 dot_size.resize(index + 1, 8);
             }
-            dot_size[index] = value.max(1.0) as u32;
+            dot_size[index] = value.clamp(1.0, 128.0) as u32;
         }
         (EditorNode::Screentone { angle, .. }, NumField::AngleAt(index)) => {
             let index = index as usize;
             if angle.len() <= index {
                 angle.resize(index + 1, 45.0);
             }
-            angle[index] = value;
+            angle[index] = value.clamp(0.0, 180.0);
         }
         (EditorNode::Screentone { ssaa_scale, .. }, NumField::SsaaScale) => {
-            *ssaa_scale = (value >= 1.0).then_some(value)
+            *ssaa_scale = (value >= 1.0).then_some(value.clamp(1.0, 16.0))
         }
-        (EditorNode::Resize { width, .. }, NumField::Width) => *width = Some(value.max(1.0) as u32),
+        (EditorNode::Resize { width, .. }, NumField::Width) => {
+            *width = Some(value.clamp(0.0, 8192.0) as u32)
+        }
         (EditorNode::Resize { height, .. }, NumField::Height) => {
-            *height = Some(value.max(1.0) as u32)
+            *height = Some(value.clamp(0.0, 8192.0) as u32)
         }
-        (EditorNode::Resize { percent, .. }, NumField::Percent) => *percent = Some(value.max(0.01)),
+        (EditorNode::Resize { percent, .. }, NumField::Percent) => {
+            *percent = Some(value.clamp(0.0, 100.0))
+        }
         (EditorNode::Resize { spread_size, .. }, NumField::SpreadSize) => {
-            *spread_size = value.max(1.0) as u32
+            *spread_size = value.clamp(0.0, 8192.0) as u32
         }
-        (EditorNode::Level { low_input, .. }, NumField::LowInput) => *low_input = value,
-        (EditorNode::Level { high_input, .. }, NumField::HighInput) => *high_input = value,
-        (EditorNode::Level { low_output, .. }, NumField::LowOutput) => *low_output = value,
-        (EditorNode::Level { high_output, .. }, NumField::HighOutput) => *high_output = value,
-        (EditorNode::Level { gamma, .. }, NumField::Gamma) => *gamma = value.max(0.01),
-        (EditorNode::HystNorm { blur_n, .. }, NumField::BlurN) => *blur_n = value.max(1.0) as u32,
+        (EditorNode::Level { low_input, .. }, NumField::LowInput) => {
+            *low_input = value.clamp(0.0, 255.0)
+        }
+        (EditorNode::Level { high_input, .. }, NumField::HighInput) => {
+            *high_input = value.clamp(0.0, 255.0)
+        }
+        (EditorNode::Level { low_output, .. }, NumField::LowOutput) => {
+            *low_output = value.clamp(0.0, 255.0)
+        }
+        (EditorNode::Level { high_output, .. }, NumField::HighOutput) => {
+            *high_output = value.clamp(0.0, 255.0)
+        }
+        (EditorNode::Level { gamma, .. }, NumField::Gamma) => *gamma = value.clamp(0.1, 10.0),
+        (EditorNode::HystNorm { blur_n, .. }, NumField::BlurN) => {
+            *blur_n = value.clamp(1.0, 32.0) as u32
+        }
         (EditorNode::HystNorm { window_radius, .. }, NumField::WindowRadius) => {
-            *window_radius = value.max(1.0) as u32
+            *window_radius = value.clamp(1.0, 64.0) as u32
         }
         (EditorNode::HystNorm { min_prominence, .. }, NumField::MinProminence) => {
-            *min_prominence = value
+            *min_prominence = value.clamp(0.0, 10.0)
         }
         (EditorNode::HystNorm { min_distance, .. }, NumField::MinDistance) => {
-            *min_distance = value.max(1.0) as u32
+            *min_distance = value.clamp(1.0, 64.0) as u32
         }
-        (EditorNode::HystNorm { percentage, .. }, NumField::Percentage) => *percentage = value,
-        (EditorNode::Noise { a, .. }, NumField::NoiseA) => *a = value,
-        (EditorNode::Noise { b, .. }, NumField::NoiseB) => *b = value,
-        (EditorNode::Noise { alpha, .. }, NumField::NoiseAlpha) => *alpha = value,
+        (EditorNode::HystNorm { percentage, .. }, NumField::Percentage) => {
+            *percentage = value.clamp(0.01, 1.0)
+        }
+        (EditorNode::Noise { a, .. }, NumField::NoiseA) => *a = value.clamp(0.01, 10.0),
+        (EditorNode::Noise { b, .. }, NumField::NoiseB) => *b = value.clamp(0.01, 10.0),
+        (EditorNode::Noise { alpha, .. }, NumField::NoiseAlpha) => *alpha = value.clamp(0.0, 1.0),
         (EditorNode::Noise { th_min, .. }, NumField::ThMin) => {
             *th_min = value.clamp(0.0, 255.0) as u8
         }
@@ -5336,9 +5454,9 @@ fn archive_path(source: &Path) -> PathBuf {
     PathBuf::from(format!("{}.zip", text.trim_end_matches(['/', '\\'])))
 }
 
-/// Extract `${source}.zip` next to a folder reader. `enclosed_name` rejects
-/// absolute and parent-relative entries, and the size cap rejects zip bombs
-/// before the decode queue is built.
+/// Extract `${source}.zip` next to a folder reader. Entries land in a fresh
+/// staging folder first; the reader folder is touched only after the complete
+/// archive passed the name and size checks.
 fn unarchive_zip(source: &Path) -> Result<usize, String> {
     const MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024;
     let archive = archive_path(source);
@@ -5350,39 +5468,74 @@ fn unarchive_zip(source: &Path) -> Result<usize, String> {
     } else {
         source.to_path_buf()
     };
-    std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
     if zip.len() > 100_000 {
         return Err("archive has more than 100000 entries".to_string());
     }
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let name = root
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "archive".to_string());
+    let staging = root.with_file_name(format!(".{name}.part-{}-{stamp}", std::process::id()));
+    if let Err(error) = std::fs::create_dir(&staging) {
+        return Err(format!("{}: {error}", staging.display()));
+    }
     let mut total = 0u64;
     let mut count = 0usize;
-    for index in 0..zip.len() {
-        let mut entry = zip.by_index(index).map_err(|error| error.to_string())?;
-        let entry_name = entry
-            .name()
-            .map(|name| name.into_owned())
-            .unwrap_or_default();
-        let Some(relative) = entry.enclosed_name() else {
-            return Err(format!("unsafe archive entry: {entry_name}"));
-        };
-        total = total.saturating_add(entry.size());
-        if total > MAX_BYTES {
-            return Err("archive expands beyond 8 GiB".to_string());
+    let result = (|| -> Result<(), String> {
+        for index in 0..zip.len() {
+            let mut entry = zip.by_index(index).map_err(|error| error.to_string())?;
+            let entry_name = entry
+                .name()
+                .map(|name| name.into_owned())
+                .unwrap_or_default();
+            let Some(relative) = entry.enclosed_name() else {
+                return Err(format!("unsafe archive entry: {entry_name}"));
+            };
+            total = total.saturating_add(entry.size());
+            if total > MAX_BYTES {
+                return Err("archive expands beyond 8 GiB".to_string());
+            }
+            let target = staging.join(relative);
+            if entry.is_dir() {
+                std::fs::create_dir_all(&target).map_err(|error| error.to_string())?;
+                continue;
+            }
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            }
+            let mut output = std::fs::File::create(&target)
+                .map_err(|error| format!("{}: {error}", target.display()))?;
+            std::io::copy(&mut entry, &mut output).map_err(|error| error.to_string())?;
+            count += 1;
         }
-        let target = root.join(relative);
-        if entry.is_dir() {
-            std::fs::create_dir_all(&target).map_err(|error| error.to_string())?;
-            continue;
+        std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+        merge_extracted(&staging, &root)?;
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&staging);
+    result.map(|()| count)
+}
+
+fn merge_extracted(source: &Path, target: &Path) -> Result<(), String> {
+    for entry in std::fs::read_dir(source).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let from = entry.path();
+        let to = target.join(entry.file_name());
+        if from.is_dir() {
+            std::fs::create_dir_all(&to).map_err(|error| error.to_string())?;
+            merge_extracted(&from, &to)?;
+        } else {
+            if to.exists() {
+                std::fs::remove_file(&to).map_err(|error| format!("{}: {error}", to.display()))?;
+            }
+            std::fs::rename(&from, &to).map_err(|error| format!("{}: {error}", to.display()))?;
         }
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-        }
-        let mut output = std::fs::File::create(&target)
-            .map_err(|error| format!("{}: {error}", target.display()))?;
-        std::io::copy(&mut entry, &mut output).map_err(|error| error.to_string())?;
-        count += 1;
     }
-    Ok(count)
+    Ok(())
 }
 
 fn absolute_path(path: &Path) -> PathBuf {
@@ -5799,13 +5952,14 @@ fn run_files(
     };
     let _ = sender.send(JobEvent::Device(backend.device_label().to_string()));
     let clean_before = nodes.iter().any(|node| {
-        matches!(
-            &node.node,
-            EditorNode::Writer {
-                clean_before: true,
-                ..
-            }
-        )
+        node.enabled
+            && matches!(
+                &node.node,
+                EditorNode::Writer {
+                    clean_before: true,
+                    ..
+                }
+            )
     });
     if clean_before && let Err(error) = clean_output_images(&output) {
         let _ = sender.send(JobEvent::Failed(error));
@@ -5813,6 +5967,7 @@ fn run_files(
     }
     let writer_format = nodes
         .iter()
+        .filter(|node| node.enabled)
         .find_map(|node| match &node.node {
             EditorNode::Writer { format, .. } => Some(*format),
             _ => None,

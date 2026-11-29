@@ -328,9 +328,9 @@ pub fn screentone(frame: &mut Frame, options: &ScreentoneOptions) {
     if frame.channels > 1 {
         *frame = to_gray(frame);
     }
-    let dot_size = options.dot_size.first().copied().unwrap_or(7).max(1);
+    let dot_size = options.dot_size.first().copied().unwrap_or(7).clamp(2, 128);
     let angle = options.angle.first().copied().unwrap_or(0.0);
-    let scale = options.ssaa_scale.unwrap_or(1.0).max(1.0);
+    let scale = options.ssaa_scale.unwrap_or(1.0).clamp(1.0, 16.0);
     let dot_type = options
         .dot_type
         .first()
@@ -389,6 +389,7 @@ fn wrap_index(value: i32, size: usize) -> usize {
 }
 
 fn dot_matrix(dot_size: usize, dot_type: &str) -> Vec<f32> {
+    let dot_size = dot_size.clamp(2, 128);
     let mut dots = vec![0.0f32; dot_size * dot_size];
     let mut inverse = vec![0.0f32; dot_size * dot_size];
     let step = 0.5f32 / (dot_size as f32 * dot_size as f32 - 1.0);
@@ -578,6 +579,11 @@ pub fn hyst_norm(
     min_distance: u32,
     percentage: f32,
 ) {
+    let blur_n = blur_n.min(32);
+    let window_radius = window_radius.clamp(1, 64);
+    let min_prominence = min_prominence.clamp(0.0, 10.0);
+    let min_distance = min_distance.clamp(1, 64);
+    let percentage = percentage.clamp(0.01, 1.0);
     let width = frame.width;
     let height = frame.height;
     let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
@@ -793,7 +799,12 @@ pub fn noise(
         3 | 4 => {
             let channels = frame.channels as usize;
             if mode == "gray" || mode == "chrome" {
-                let (mut luv, minimum, maximum) = rgb_to_luv(&frame.data, frame.pixel_count());
+                let mut rgb_input = Vec::with_capacity(frame.pixel_count() * 3);
+                for pixel in 0..frame.pixel_count() {
+                    let start = pixel * channels;
+                    rgb_input.extend_from_slice(&frame.data[start..start + 3]);
+                }
+                let (mut luv, minimum, maximum) = rgb_to_luv(&rgb_input, frame.pixel_count());
                 if mode == "gray" {
                     for index in 0..frame.pixel_count() {
                         luv[index * 3] = ((luv[index * 3] - minimum[0])
@@ -991,5 +1002,26 @@ mod added_tests {
         assert_eq!(frame.data[0], source.data[0]);
         assert!(frame.data[2].is_finite());
         assert_eq!(frame.data[3], source.data[3]);
+    }
+
+    #[test]
+    fn gray_noise_ignores_the_alpha_channel() {
+        let mut rgb = Vec::new();
+        let mut rgba = Vec::new();
+        for pixel in 0..16 {
+            let value = pixel as f32 / 15.0;
+            rgb.extend_from_slice(&[value, 1.0 - value, value * 0.5]);
+            rgba.extend_from_slice(&[value, 1.0 - value, value * 0.5, 0.25]);
+        }
+        let mut rgb = Frame::new(16, 1, 3, rgb);
+        let mut rgba = Frame::new(16, 1, 4, rgba);
+        noise(&mut rgb, 1.0, 1.0, 0.5, "gray", 0, 255, Some(9));
+        noise(&mut rgba, 1.0, 1.0, 0.5, "gray", 0, 255, Some(9));
+        for pixel in 0..16 {
+            assert!((rgb.data[pixel * 3] - rgba.data[pixel * 4]).abs() < 1e-6);
+            assert!((rgb.data[pixel * 3 + 1] - rgba.data[pixel * 4 + 1]).abs() < 1e-6);
+            assert!((rgb.data[pixel * 3 + 2] - rgba.data[pixel * 4 + 2]).abs() < 1e-6);
+            assert!((rgba.data[pixel * 4 + 3] - 0.25).abs() < 1e-6);
+        }
     }
 }
