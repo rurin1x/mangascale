@@ -37,17 +37,15 @@ macro_rules! icons {
 }
 
 icons! {
-    "icons/arrow-down.svg" => "arrow-down.svg",
-    "icons/arrow-up.svg" => "arrow-up.svg",
     "icons/check.svg" => "check.svg",
     "icons/chevron-down.svg" => "chevron-down.svg",
-    "icons/chevron-left.svg" => "chevron-left.svg",
     "icons/chevron-right.svg" => "chevron-right.svg",
     "icons/chevron-up.svg" => "chevron-up.svg",
     "icons/chevrons-down.svg" => "chevrons-down.svg",
     "icons/chevrons-up.svg" => "chevrons-up.svg",
     "icons/copy.svg" => "copy.svg",
     "icons/download.svg" => "download.svg",
+    "icons/folder.svg" => "folder.svg",
     "icons/drag-drop.svg" => "drag-drop.svg",
     "icons/layout-sidebar.svg" => "layout-sidebar.svg",
     "icons/layout-sidebar-right.svg" => "layout-sidebar-right.svg",

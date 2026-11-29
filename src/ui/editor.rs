@@ -4,7 +4,7 @@
 //! panel sit beside it. The implementation keeps the reference node order and
 //! option names, and runs through the typed float pipeline.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,22 +15,21 @@ use gpui::prelude::*;
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Application, Bounds, ClickEvent, ClipboardItem,
     Context, CursorStyle, FocusHandle, FontWeight, HighlightStyle, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Point, Render, ScrollDelta,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Point, Render, Rgba, ScrollDelta,
     ScrollWheelEvent, SharedString, StyledText, Task, TextStyle, WhiteSpace, Window, WindowBounds,
-    WindowOptions, actions, div, img, px, relative, rgb, size, svg,
+    WindowOptions, actions, div, ease_in_out, img, px, relative, rgb, rgba, size, svg,
 };
 use image::{Frame as ImageFrame, RgbaImage};
 
 use super::i18n::{self, Locale, Strings, strings};
 use super::theme;
+use crate::app::plugins::{self as plugin_store, InstalledPlugin, PluginStore};
 use crate::app::presets::{self as preset_store, PresetStore};
 use crate::app::settings::{self, LanguageChoice, Settings};
 use crate::compat;
 use crate::inference::{self, DeviceChoice};
 use crate::pipeline::parity::{self, EditorNode, EditorPipelineNode, ModelRef, StockPreset};
-use crate::pipeline::{
-    self, Issue, OutputFormat, Progress, RunError, Stage, Tiler, UpscaleBackend,
-};
+use crate::pipeline::{self, OutputFormat, Progress, RunError, Stage, Tiler, UpscaleBackend};
 
 const MAX_PRESET_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -46,6 +45,7 @@ actions!(
         ShowPresets,
         ShowRun,
         ShowSettings,
+        ShowPlugins,
         ToggleSelected,
         SelectPrevious,
         SelectNext,
@@ -67,11 +67,8 @@ const PREVIEW_SIDE: u32 = 1400;
 /// to a different glyph.
 #[derive(Clone, Copy)]
 enum Icon {
-    ArrowDown,
-    ArrowUp,
     Check,
     ChevronDown,
-    ChevronLeft,
     ChevronRight,
     ChevronUp,
     ChevronsDown,
@@ -79,6 +76,7 @@ enum Icon {
     Copy,
     Download,
     Drag,
+    Folder,
     LayoutSidebar,
     LayoutSidebarRight,
     Menu,
@@ -97,11 +95,8 @@ enum Icon {
 impl Icon {
     fn path(self) -> &'static str {
         match self {
-            Self::ArrowDown => "icons/arrow-down.svg",
-            Self::ArrowUp => "icons/arrow-up.svg",
             Self::Check => "icons/check.svg",
             Self::ChevronDown => "icons/chevron-down.svg",
-            Self::ChevronLeft => "icons/chevron-left.svg",
             Self::ChevronRight => "icons/chevron-right.svg",
             Self::ChevronUp => "icons/chevron-up.svg",
             Self::ChevronsDown => "icons/chevrons-down.svg",
@@ -109,6 +104,7 @@ impl Icon {
             Self::Copy => "icons/copy.svg",
             Self::Download => "icons/download.svg",
             Self::Drag => "icons/drag-drop.svg",
+            Self::Folder => "icons/folder.svg",
             Self::LayoutSidebar => "icons/layout-sidebar.svg",
             Self::LayoutSidebarRight => "icons/layout-sidebar-right.svg",
             Self::Menu => "icons/menu-2.svg",
@@ -123,6 +119,16 @@ impl Icon {
             Self::Upload => "icons/upload.svg",
             Self::X => "icons/x.svg",
         }
+    }
+}
+
+fn mix_color(from: Rgba, to: Rgba, amount: f32) -> Rgba {
+    let amount = amount.clamp(0.0, 1.0);
+    Rgba {
+        r: from.r + (to.r - from.r) * amount,
+        g: from.g + (to.g - from.g) * amount,
+        b: from.b + (to.b - from.b) * amount,
+        a: from.a + (to.a - from.a) * amount,
     }
 }
 
@@ -166,6 +172,7 @@ pub fn run() {
                 gpui::KeyBinding::new("ctrl-3", ShowPresets, Some("Editor")),
                 gpui::KeyBinding::new("ctrl-4", ShowRun, Some("Editor")),
                 gpui::KeyBinding::new("ctrl-5", ShowSettings, Some("Editor")),
+                gpui::KeyBinding::new("ctrl-6", ShowPlugins, Some("Editor")),
                 gpui::KeyBinding::new("ctrl-e", ToggleSelected, Some("Editor")),
                 gpui::KeyBinding::new("ctrl-shift-e", ToggleAll, Some("Editor")),
                 gpui::KeyBinding::new("alt-up", SelectPrevious, Some("Editor")),
@@ -266,10 +273,11 @@ enum ChoiceField {
     PsdFit,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Editing {
     Code,
     PresetName,
+    SwapSearch,
     Name(u64),
     Number(u64, NumField),
     Model(u64),
@@ -296,6 +304,8 @@ struct Running {
     total: usize,
     tiles_done: u32,
     tiles_total: u32,
+    progress_from: f32,
+    progress_to: f32,
     started: Instant,
     device: Option<String>,
     succeeded: usize,
@@ -304,10 +314,33 @@ struct Running {
     cancel: Arc<AtomicBool>,
 }
 
+impl Running {
+    fn note_progress(&mut self) {
+        let within = if self.tiles_total == 0 {
+            0.0
+        } else {
+            self.tiles_done as f32 / self.tiles_total as f32
+        };
+        let next = if self.total == 0 {
+            0.0
+        } else {
+            ((self.file.saturating_sub(1) as f32 + within) / self.total as f32).clamp(0.0, 1.0)
+        };
+        self.progress_from = self.progress_to;
+        self.progress_to = next;
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Severity {
     Warning,
     Error,
+}
+
+#[derive(Clone, Debug)]
+struct PluginPreview {
+    manifest: compat::PluginManifest,
+    source: PathBuf,
 }
 
 #[derive(Clone, Debug)]
@@ -419,7 +452,12 @@ struct Workspace {
     left_width: f32,
     right_width: f32,
     resizing: Option<(bool, f32, f32)>,
+    splitter_hover: Option<bool>,
+    splitter_epochs: [u64; 2],
     drag_target: Option<u64>,
+    dragging: Option<u64>,
+    drag_epoch: u64,
+    switch_epochs: HashMap<String, u64>,
     swap_menu: Option<u64>,
     swap_filter: String,
     add_menu: bool,
@@ -428,7 +466,9 @@ struct Workspace {
     panel_more: bool,
     preset_menu: bool,
     language_menu: bool,
+    models_open: bool,
     running: Option<Running>,
+    run_seq: u64,
     job: Option<Job>,
     poll_task: Option<Task<()>>,
     result: Option<ResultView>,
@@ -438,6 +478,11 @@ struct Workspace {
     preview_drag: Option<(f32, f32, f32, f32)>,
     preview_before: bool,
     plugin_pending: bool,
+    plugin_store: PluginStore,
+    plugin_preview: Option<PluginPreview>,
+    plugin_denied: Vec<String>,
+    plugin_path_text: String,
+    plugin_catalog_open: bool,
     extracting: bool,
     unarchive_done: Option<PathBuf>,
     notice: Option<String>,
@@ -472,7 +517,16 @@ impl Workspace {
                     .then_some(format!("presets.json: {error}")),
             ),
         };
-        let notice = preset_error;
+        let (plugin_store, plugin_error) = match plugin_store::load_from(&plugin_store::path()) {
+            Ok(store) => (store, None),
+            Err(error) => (
+                PluginStore::default(),
+                plugin_store::path()
+                    .exists()
+                    .then_some(format!("plugins.json: {error}")),
+            ),
+        };
+        let notice = preset_error.or(plugin_error);
         let mut nodes = StockPreset::Default.nodes();
         if let Some(path) = initial_file.as_ref() {
             for node in &mut nodes {
@@ -499,7 +553,7 @@ impl Workspace {
             next_id: 20,
             selected,
             preset: StockPreset::Default,
-            active_preset: "default".to_string(),
+            active_preset: String::new(),
             preset_store,
             preset_name: String::new(),
             source,
@@ -514,7 +568,12 @@ impl Workspace {
             left_width: SIDE_WIDTH,
             right_width: RIGHT_WIDTH,
             resizing: None,
+            splitter_hover: None,
+            splitter_epochs: [0, 0],
             drag_target: None,
+            dragging: None,
+            drag_epoch: 0,
+            switch_epochs: HashMap::new(),
             swap_menu: None,
             swap_filter: String::new(),
             add_menu: false,
@@ -523,7 +582,9 @@ impl Workspace {
             panel_more: false,
             preset_menu: false,
             language_menu: false,
+            models_open: false,
             running: None,
+            run_seq: 0,
             job: None,
             poll_task: None,
             result: None,
@@ -533,6 +594,11 @@ impl Workspace {
             preview_drag: None,
             preview_before: false,
             plugin_pending: false,
+            plugin_store,
+            plugin_preview: None,
+            plugin_denied: Vec::new(),
+            plugin_path_text: String::new(),
+            plugin_catalog_open: false,
             extracting: false,
             unarchive_done: None,
             notice,
@@ -614,7 +680,7 @@ impl Workspace {
             | Editing::ReaderPath(id)
             | Editing::WriterPath(id)
             | Editing::PsdSource(id) => node.id == *id,
-            Editing::Code | Editing::PresetName | Editing::AddSearch => false,
+            Editing::Code | Editing::PresetName | Editing::SwapSearch | Editing::AddSearch => false,
         })?;
         Some(match editing {
             Editing::Name(_) => node.name.clone().unwrap_or_default(),
@@ -638,19 +704,39 @@ impl Workspace {
                 _ => return None,
             },
             Editing::PsdSource(_) => match &node.node {
-                EditorNode::Writer { psd: Some(psd), .. } => psd.source_path.clone(),
+                EditorNode::Writer { psd, .. } => psd
+                    .as_ref()
+                    .map(|psd| psd.source_path.clone())
+                    .unwrap_or_default(),
                 _ => return None,
             },
-            Editing::Code | Editing::PresetName | Editing::AddSearch => return None,
+            Editing::Code | Editing::PresetName | Editing::SwapSearch | Editing::AddSearch => {
+                return None;
+            }
         })
     }
 
     fn key_input(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        if event.keystroke.key == "escape" && self.editing.is_none() {
+            let had_overlay = self.add_menu
+                || self.swap_menu.is_some()
+                || self.preset_menu
+                || self.panel_more
+                || self.models_open
+                || self.language_menu
+                || self.open_choice.is_some();
+            if had_overlay {
+                self.dismiss_overlays();
+                cx.notify();
+            }
+            return;
+        }
         if self.editing.is_none() {
             return;
         }
         let code = matches!(self.editing.as_ref(), Some(Editing::Code));
         let add_search = matches!(self.editing.as_ref(), Some(Editing::AddSearch));
+        let swap_search = matches!(self.editing.as_ref(), Some(Editing::SwapSearch));
         match event.keystroke.key.as_str() {
             "v" if event.keystroke.modifiers.control => {
                 if let Some(item) = cx.read_from_clipboard()
@@ -670,7 +756,12 @@ impl Workspace {
                 }
             }
             "enter" if add_search => self.add_first_match(cx),
+            "enter" if swap_search => self.swap_first_match(cx),
             "enter" if !code => self.commit_edit(cx),
+            "escape" if add_search || swap_search => {
+                self.dismiss_overlays();
+                cx.notify();
+            }
             "escape" => {
                 self.editing = None;
                 self.edit_buffer.clear();
@@ -709,6 +800,24 @@ impl Workspace {
         }
     }
 
+    fn dismiss_overlays(&mut self) {
+        self.add_menu = false;
+        self.swap_menu = None;
+        self.preset_menu = false;
+        self.panel_more = false;
+        self.models_open = false;
+        self.language_menu = false;
+        self.open_choice = None;
+        if matches!(
+            self.editing,
+            Some(Editing::AddSearch) | Some(Editing::SwapSearch)
+        ) {
+            self.editing = None;
+            self.edit_buffer.clear();
+        }
+        self.swap_filter.clear();
+    }
+
     fn finish_inline_edit(&mut self, cx: &mut Context<Self>) {
         if matches!(self.editing, Some(Editing::AddSearch) | None) {
             return;
@@ -728,6 +837,9 @@ impl Workspace {
             }
             Editing::PresetName => {
                 self.preset_name = text.trim().to_string();
+            }
+            Editing::SwapSearch => {
+                self.swap_filter = text;
             }
             Editing::Code => match parity::nodes_from_json(&text) {
                 Ok(nodes) => {
@@ -811,9 +923,9 @@ impl Workspace {
             }
             Editing::PsdSource(id) => {
                 if let Some(node) = self.nodes.iter_mut().find(|node| node.id == id)
-                    && let EditorNode::Writer { psd: Some(psd), .. } = &mut node.node
+                    && let EditorNode::Writer { psd, .. } = &mut node.node
                 {
-                    psd.source_path = text.trim().to_string();
+                    psd.get_or_insert_with(Default::default).source_path = text.trim().to_string();
                 }
             }
         }
@@ -853,6 +965,45 @@ impl Workspace {
         self.result = None;
         self.notice = None;
         cx.notify();
+    }
+
+    fn swap_first_match(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.swap_menu else {
+            return;
+        };
+        let Some(current) = self
+            .nodes
+            .iter()
+            .find(|node| node.id == id)
+            .map(|node| node.node.kind())
+        else {
+            return;
+        };
+        let query = self.edit_buffer.to_lowercase();
+        let entries = [
+            ("folder_reader", self.t().add_reader),
+            ("upscale", self.t().add_upscale),
+            ("sharp", self.t().add_sharp),
+            ("screentone", self.t().add_screentone),
+            ("resize", self.t().add_resize),
+            ("level", self.t().add_level),
+            ("cvt_color", self.t().add_cvt),
+            ("hyst_norm", self.t().add_hyst),
+            ("noise", self.t().add_noise),
+            ("folder_writer", self.t().add_writer),
+        ];
+        let Some((kind, _)) = entries.into_iter().find(|(kind, label)| {
+            *kind != current
+                && (query.is_empty()
+                    || label.to_lowercase().contains(&query)
+                    || kind.contains(&query))
+        }) else {
+            return;
+        };
+        self.swap_menu = None;
+        self.swap_filter.clear();
+        self.editing = None;
+        self.swap_node(id, kind, cx);
     }
 
     fn add_first_match(&mut self, cx: &mut Context<Self>) {
@@ -922,6 +1073,8 @@ impl Workspace {
             .is_some_and(|node| node.id == id)
         {
             self.drag_target = None;
+            self.dragging = None;
+            self.dragging = None;
             cx.notify();
             return;
         }
@@ -1022,7 +1175,7 @@ impl Workspace {
                     *mode = cycle(mode, &["gray", "rgb", "dynamic"]).to_string()
                 }
                 (EditorNode::Upscale { dtype, .. }, ChoiceField::Dtype) => {
-                    *dtype = cycle(dtype, &["F32"]).to_string()
+                    *dtype = cycle(dtype, &["F32", "F16", "BF16"]).to_string()
                 }
                 (EditorNode::Upscale { tiler, .. }, ChoiceField::Tiler) => {
                     *tiler = if *tiler == Tiler::Exact {
@@ -1054,7 +1207,7 @@ impl Workspace {
                     }
                     let current = dot_type.get(index).map(String::as_str).unwrap_or("circle");
                     dot_type[index] =
-                        cycle(current, &["circle", "cross", "ellipse", "line", "invline"])
+                        cycle(current, &["circle", "line", "cross", "ellipse", "invline"])
                             .to_string();
                 }
                 (
@@ -1068,7 +1221,7 @@ impl Workspace {
                     ChoiceField::ResizeType,
                 ) => {
                     let next =
-                        cycle(resize_type, &["width", "height", "percent", "absolute"]).to_string();
+                        cycle(resize_type, &["width", "height", "absolute", "percent"]).to_string();
                     *resize_type = next.clone();
                     match next.as_str() {
                         "width" => {
@@ -1110,7 +1263,7 @@ impl Workspace {
                     *cvt_type = cycle_cvt(*cvt_type)
                 }
                 (EditorNode::Noise { mode, .. }, ChoiceField::NoiseMode) => {
-                    *mode = cycle(mode, &["rgb", "gray", "chrome"]).to_string()
+                    *mode = cycle(mode, &["gray", "rgb", "chrome"]).to_string()
                 }
                 (EditorNode::Writer { format, .. }, ChoiceField::WriterFormat) => {
                     *format = if *format == OutputFormat::Png {
@@ -1296,9 +1449,9 @@ impl Workspace {
     fn choose_psd_source(&mut self, id: u64, cx: &mut Context<Self>) {
         if let Some(path) = super::pick_folder_dialog(self.t().field_psd_source) {
             if let Some(node) = self.nodes.iter_mut().find(|node| node.id == id)
-                && let EditorNode::Writer { psd: Some(psd), .. } = &mut node.node
+                && let EditorNode::Writer { psd, .. } = &mut node.node
             {
-                psd.source_path = path.display().to_string();
+                psd.get_or_insert_with(Default::default).source_path = path.display().to_string();
             }
             cx.notify();
         }
@@ -1499,12 +1652,7 @@ impl Workspace {
                     if node.enabled && first_model.is_none() {
                         first_model = Some(model);
                     }
-                    if !matches!(dtype.as_str(), "F32" | "F16" | "BF16") {
-                        push(
-                            Severity::Error,
-                            i18n::diag_field(self.locale, "dtype", strings.unsupported_precision),
-                        );
-                    } else if dtype != "F32" {
+                    if dtype != "F32" {
                         push(
                             Severity::Error,
                             i18n::diag_field(self.locale, "dtype", strings.unsupported_precision),
@@ -1551,10 +1699,7 @@ impl Workspace {
                             );
                         }
                     }
-                    if !matches!(
-                        canny_type.as_str(),
-                        "unsharp" | "canny" | "none" | "disabled"
-                    ) {
+                    if !matches!(canny_type.as_str(), "normal" | "invert" | "unsharp") {
                         push(
                             Severity::Error,
                             i18n::diag_field(self.locale, "canny_type", strings.invalid),
@@ -1569,17 +1714,13 @@ impl Workspace {
                     ssaa_scale,
                     ..
                 } => {
-                    if mode != "gray" {
+                    if !matches!(mode.as_str(), "gray" | "rgb" | "hsv" | "cmyk") {
                         push(
                             Severity::Error,
-                            i18n::diag_field(
-                                self.locale,
-                                "halftone_mode",
-                                strings.unsupported_screentone,
-                            ),
+                            i18n::diag_field(self.locale, "halftone_mode", strings.invalid),
                         );
                     }
-                    if dot_size.is_empty() || dot_size.iter().any(|size| *size == 0) {
+                    if dot_size.is_empty() || dot_size.contains(&0) {
                         push(
                             Severity::Error,
                             i18n::diag_between(self.locale, "dot_size", "1", "∞"),
@@ -1881,14 +2022,6 @@ impl Workspace {
                         }
                     ));
                 }
-                EditorNode::Screentone { mode, .. } if mode != "gray" => {
-                    return Some(match self.locale {
-                        Locale::En => {
-                            "Only grayscale screentone is implemented in this build.".to_string()
-                        }
-                        Locale::Ru => "В этой сборке реализован только серый скринтон.".to_string(),
-                    });
-                }
                 EditorNode::Writer { psd: Some(psd), .. } if psd.enabled => {
                     return Some(match self.locale {
                         Locale::En => {
@@ -1907,13 +2040,119 @@ impl Workspace {
         if self.running.is_some() || self.plugin_pending || self.extracting {
             return;
         }
-        let Some(source) = self.source.clone() else {
-            self.notice = Some(self.t().run_no_source.to_string());
+        let workers: Vec<InstalledPlugin> = self.plugin_store.workers().cloned().collect();
+        if workers.is_empty() {
+            if let Some(output) = self.output.clone() {
+                let nodes = self.nodes.clone();
+                self.start_run_prepared(nodes, output, cx);
+            } else {
+                self.notice = Some(self.t().run_no_output.to_string());
+                self.panel = PanelTab::Run;
+                cx.notify();
+            }
+            return;
+        }
+        if plugin_host_path().is_none() {
+            self.notice = Some(self.t().plugin_host_missing.to_string());
+            self.panel = PanelTab::Run;
             cx.notify();
             return;
-        };
-        let Some(output) = self.output.clone() else {
-            self.notice = Some(self.t().run_no_output.to_string());
+        }
+        if let Some(issue) = self.preflight() {
+            self.notice = Some(issue);
+            self.panel = PanelTab::Run;
+            cx.notify();
+            return;
+        }
+        let input = parity::config_json(&self.nodes);
+        self.plugin_pending = true;
+        self.notice = None;
+        self.panel = PanelTab::Run;
+        for plugin in &workers {
+            self.push_log(format!("plugin: {}", plugin.manifest.name));
+        }
+        cx.notify();
+        let task = cx.background_spawn(async move { run_plugin_chain(input, workers) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |workspace, cx| {
+                workspace.plugin_pending = false;
+                match result {
+                    Ok((text, names)) => match parity::nodes_from_json(&text) {
+                        Ok(nodes) => {
+                            let output = nodes
+                                .iter()
+                                .filter(|node| node.enabled)
+                                .find_map(|node| match &node.node {
+                                    EditorNode::Writer {
+                                        path: Some(path),
+                                        folder,
+                                        ..
+                                    } => Some(if *folder {
+                                        path.clone()
+                                    } else {
+                                        path.parent().map(Path::to_path_buf).unwrap_or_default()
+                                    }),
+                                    _ => None,
+                                })
+                                .or_else(|| workspace.output.clone());
+                            match output {
+                                Some(output) if !output.as_os_str().is_empty() => {
+                                    workspace.notice = Some(format!(
+                                        "{} {}",
+                                        workspace.t().plugin_applied,
+                                        workspace
+                                            .plugin_store
+                                            .workers()
+                                            .map(|plugin| plugin.manifest.name.as_str())
+                                            .collect::<Vec<_>>()
+                                            .join(", ")
+                                    ));
+                                    workspace.start_run_prepared(nodes, output, cx);
+                                    for name in names {
+                                        workspace.push_log(format!("plugin ok: {name}"));
+                                    }
+                                }
+                                _ => {
+                                    workspace.notice =
+                                        Some(workspace.t().run_no_output.to_string());
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            workspace.notice = Some(format!(
+                                "{}{error}",
+                                i18n::plugin_strings(workspace.locale).run_failed
+                            ));
+                            workspace.push_log(format!("plugin error: {error}"));
+                        }
+                    },
+                    Err(detail) => {
+                        workspace.notice = Some(format!(
+                            "{}{detail}",
+                            i18n::plugin_strings(workspace.locale).run_failed
+                        ));
+                        workspace.push_log(format!("plugin error: {detail}"));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn start_run_prepared(
+        &mut self,
+        nodes: Vec<EditorPipelineNode>,
+        output: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        if self.running.is_some() || self.plugin_pending || self.extracting {
+            return;
+        }
+        let Some(source) = self.source.clone() else {
+            self.notice = Some(self.t().run_no_source.to_string());
             cx.notify();
             return;
         };
@@ -1938,7 +2177,7 @@ impl Workspace {
             return;
         }
         let Some(model) =
-            self.nodes
+            nodes
                 .iter()
                 .filter(|node| node.enabled)
                 .find_map(|node| match &node.node {
@@ -1950,8 +2189,7 @@ impl Workspace {
             cx.notify();
             return;
         };
-        let recursive = self
-            .nodes
+        let recursive = nodes
             .iter()
             .filter(|node| node.enabled)
             .find_map(|node| match &node.node {
@@ -1959,11 +2197,10 @@ impl Workspace {
                 _ => None,
             })
             .unwrap_or(false);
-        self.run_log.clear();
         self.preview_zoom = 1.0;
         self.preview_pan = (0.0, 0.0);
         self.preview_before = false;
-        let unarchive = self.nodes.iter().any(|node| {
+        let unarchive = nodes.iter().any(|node| {
             node.enabled
                 && matches!(
                     &node.node,
@@ -1974,7 +2211,6 @@ impl Workspace {
                 )
         });
         if unarchive && self.unarchive_done.as_deref() != Some(source.as_path()) {
-            self.run_log.clear();
             self.push_log(format!("unarchive: {}", archive_path(&source).display()));
             self.extracting = true;
             self.notice = Some(match self.locale {
@@ -1984,6 +2220,8 @@ impl Workspace {
             cx.notify();
             let path = source.clone();
             let task = cx.background_spawn(async move { unarchive_zip(&path) });
+            let nodes_for_run = nodes.clone();
+            let output_for_run = output.clone();
             cx.spawn(async move |this, cx| {
                 let result = task.await;
                 this.update(cx, |workspace, cx| {
@@ -1993,7 +2231,7 @@ impl Workspace {
                             workspace.unarchive_done = Some(source);
                             workspace.push_log(format!("unarchive: {count} files"));
                             workspace.notice = None;
-                            workspace.start_run(cx);
+                            workspace.start_run_prepared(nodes_for_run, output_for_run, cx);
                         }
                         Err(error) => {
                             workspace.notice = Some(match workspace.locale {
@@ -2051,7 +2289,6 @@ impl Workspace {
                 return;
             }
         };
-        let nodes = self.nodes.clone();
         let mode = nodes
             .iter()
             .filter(|node| node.enabled)
@@ -2087,12 +2324,15 @@ impl Workspace {
             events,
             cancel: Arc::clone(&cancel),
         });
+        self.run_seq = self.run_seq.wrapping_add(1);
         self.running = Some(Running {
             stage: Stage::Decode,
             file: 0,
             total,
             tiles_done: 0,
             tiles_total: 0,
+            progress_from: 0.0,
+            progress_to: 0.0,
             started: Instant::now(),
             device: None,
             succeeded: 0,
@@ -2178,6 +2418,7 @@ impl Workspace {
                     if let Some(running) = &mut self.running {
                         running.tiles_done = done;
                         running.tiles_total = total;
+                        running.note_progress();
                     }
                 }
                 JobEvent::Start { index, name } => {
@@ -2188,6 +2429,7 @@ impl Workspace {
                         running.stage = Stage::Decode;
                         running.tiles_done = 0;
                         running.tiles_total = 0;
+                        running.note_progress();
                     }
                 }
                 JobEvent::FileDone {
@@ -2209,6 +2451,7 @@ impl Workspace {
                         running.file = index;
                         running.succeeded += 1;
                         running.current = name;
+                        running.note_progress();
                     }
                     let image = render_image(&preview);
                     self.result = Some(ResultView {
@@ -2233,6 +2476,7 @@ impl Workspace {
                     if let Some(running) = &mut self.running {
                         running.failed += 1;
                         running.current = name;
+                        running.note_progress();
                     }
                     self.notice = Some(detail);
                 }
@@ -2246,6 +2490,8 @@ impl Workspace {
                         running.succeeded = succeeded;
                         running.failed = failed;
                         running.current.clear();
+                        running.progress_from = running.progress_to;
+                        running.progress_to = 1.0;
                         let _ = elapsed;
                     }
                     self.notice = Some(match self.locale {
@@ -2319,26 +2565,58 @@ impl Workspace {
     }
 
     fn splitter(&mut self, left: bool, cx: &mut Context<Self>) -> AnyElement {
+        let workspace = cx.entity().downgrade();
+        let hovered = self.splitter_hover == Some(left);
+        let epoch = self.splitter_epochs[left as usize];
+        let animation_id = SharedString::from(format!("splitter-{left}-{hovered}-{epoch}"));
+        let line_id = SharedString::from(format!("splitter-line-{left}"));
         div()
+            .id(SharedString::from(format!("splitter-{left}")))
             .w(px(10.))
             .h_full()
             .flex_shrink_0()
             .flex()
             .justify_center()
             .cursor(CursorStyle::ResizeLeftRight)
+            .on_hover(move |hovered, _, cx| {
+                workspace
+                    .update(cx, |this, cx| {
+                        let next = hovered.then_some(left);
+                        if this.splitter_hover != next {
+                            this.splitter_hover = next;
+                            this.splitter_epochs[left as usize] =
+                                this.splitter_epochs[left as usize].wrapping_add(1);
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                     this.begin_resize(left, f32::from(event.position.x), cx);
                 }),
             )
-            .child(
-                div()
-                    .w(px(2.))
-                    .h(px(48.))
-                    .rounded_full()
-                    .bg(rgb(theme::BORDER_STRONG)),
-            )
+            .child(div().id(line_id).w(px(2.)).with_animation(
+                animation_id,
+                Animation::new(Duration::from_millis(120)).with_easing(ease_in_out),
+                move |line, delta| {
+                    let (from_height, to_height) = if hovered { (48., 72.) } else { (72., 48.) };
+                    let from = if hovered {
+                        rgb(theme::BORDER_STRONG)
+                    } else {
+                        rgb(theme::PRIMARY)
+                    };
+                    let to = if hovered {
+                        rgb(theme::PRIMARY)
+                    } else {
+                        rgb(theme::BORDER_STRONG)
+                    };
+                    line.h(px(from_height + (to_height - from_height) * delta))
+                        .rounded_full()
+                        .bg(mix_color(from, to, delta))
+                },
+            ))
             .into_any_element()
     }
 
@@ -2476,6 +2754,33 @@ impl Workspace {
         let diagnostics = self.diagnostics();
         let mut cards = Vec::new();
         for index in 0..self.nodes.len() {
+            let id = self.nodes[index].id;
+            if self.drag_target == Some(id) {
+                let animation_id = SharedString::from(format!("drop-{}-{id}", self.drag_epoch));
+                cards.push(
+                    div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .with_animation(
+                            animation_id,
+                            Animation::new(Duration::from_millis(120)).with_easing(ease_in_out),
+                            |wrapper, delta| {
+                                wrapper.child(
+                                    div()
+                                        .mx(px(8.))
+                                        .h(px(12. * delta))
+                                        .rounded(px(8.))
+                                        .border_dashed()
+                                        .border_1()
+                                        .border_color(rgb(theme::PRIMARY))
+                                        .bg(rgba(0x97515126))
+                                        .opacity(delta),
+                                )
+                            },
+                        )
+                        .into_any_element(),
+                );
+            }
             cards.push(self.node_card(index, &diagnostics, cx));
         }
         let mut add_items = Vec::new();
@@ -2503,6 +2808,7 @@ impl Workspace {
             }
         }
         div()
+            .relative()
             .flex()
             .flex_col()
             .flex_1()
@@ -2523,11 +2829,12 @@ impl Workspace {
                     .border_b_1()
                     .border_color(rgb(theme::BORDER))
                     .child(self.tool_button(
+                        "tool-outline",
                         Icon::LayoutSidebar,
                         self.show_left,
                         true,
                         cx,
-                        |this, cx| {
+                        |this, _, cx| {
                             this.show_left = !this.show_left;
                             cx.notify();
                         },
@@ -2546,6 +2853,7 @@ impl Workspace {
                             }),
                     )
                     .child(self.tool_button(
+                        "tool-fold",
                         if self.nodes.iter().any(|node| !node.collapsed) {
                             Icon::ChevronsUp
                         } else {
@@ -2554,7 +2862,7 @@ impl Workspace {
                         false,
                         !self.nodes.is_empty(),
                         cx,
-                        |this, cx| {
+                        |this, _, cx| {
                             let collapse = this.nodes.iter().any(|node| !node.collapsed);
                             for node in &mut this.nodes {
                                 node.collapsed = collapse;
@@ -2562,56 +2870,105 @@ impl Workspace {
                             cx.notify();
                         },
                     ))
-                    .child(
-                        self.tool_button(Icon::Plus, self.add_menu, true, cx, |this, cx| {
-                            this.add_menu = !this.add_menu;
-                            cx.notify();
-                        }),
-                    )
                     .child(self.tool_button(
+                        "tool-add",
+                        Icon::Plus,
+                        self.add_menu,
+                        true,
+                        cx,
+                        |this, window, cx| {
+                            let opening = !this.add_menu;
+                            this.dismiss_overlays();
+                            this.add_menu = opening;
+                            if opening {
+                                this.add_filter.clear();
+                                this.edit_buffer.clear();
+                                this.editing = Some(Editing::AddSearch);
+                                window.focus(&this.focus);
+                            }
+                            cx.notify();
+                        },
+                    ))
+                    .child(self.tool_button(
+                        "tool-settings",
                         Icon::LayoutSidebarRight,
                         self.show_right,
                         true,
                         cx,
-                        |this, cx| {
+                        |this, _, cx| {
                             this.show_right = !this.show_right;
                             cx.notify();
                         },
                     )),
             )
+            .child(
+                div()
+                    .id("stack-scroll")
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .flex_1()
+                    .min_h(px(0.))
+                    .mx(px(10.))
+                    .overflow_y_scroll()
+                    .children(cards),
+            )
             .when(self.add_menu, |this| {
                 this.child(
                     div()
+                        .id("add-menu")
+                        .occlude()
+                        .absolute()
+                        .top(px(48.))
+                        .right(px(56.))
+                        .w(px(260.))
+                        .max_h(px(400.))
                         .flex()
                         .flex_col()
                         .gap(px(4.))
                         .p(px(4.))
                         .rounded(px(12.))
-                        .bg(rgb(theme::SUNKEN))
+                        .bg(rgb(theme::SURFACE_STRONG))
                         .border_1()
                         .border_color(rgb(theme::BORDER))
+                        .shadow_lg()
                         .child(
                             div()
                                 .id("add-search")
-                                .h(px(30.))
+                                .h(px(32.))
                                 .flex()
                                 .items_center()
-                                .px(px(8.))
+                                .gap(px(6.))
+                                .px(px(10.))
                                 .rounded(px(8.))
+                                .border_1()
+                                .border_color(rgb(
+                                    if matches!(self.editing, Some(Editing::AddSearch)) {
+                                        theme::PRIMARY
+                                    } else {
+                                        theme::BORDER
+                                    },
+                                ))
                                 .bg(rgb(theme::FIELD))
                                 .text_sm()
-                                .cursor_pointer()
+                                .cursor_text()
                                 .text_color(rgb(
                                     if self.add_filter.is_empty()
-                                        && !matches!(self.editing, Some(Editing::AddSearch))
+                                        && (self.edit_buffer.is_empty()
+                                            || !matches!(self.editing, Some(Editing::AddSearch)))
                                     {
                                         theme::MUTED
                                     } else {
                                         theme::TEXT
                                     },
                                 ))
+                                .child(icon(Icon::Search, 13.))
                                 .child(if matches!(self.editing, Some(Editing::AddSearch)) {
-                                    format!("{}│", self.edit_buffer)
+                                    if self.edit_buffer.is_empty() {
+                                        format!("{}│", t.search_node)
+                                    } else {
+                                        format!("{}│", self.edit_buffer)
+                                    }
                                 } else if self.add_filter.is_empty() {
                                     t.search_node.to_string()
                                 } else {
@@ -2626,21 +2983,29 @@ impl Workspace {
                                     );
                                 })),
                         )
-                        .child(div().flex().flex_wrap().gap(px(2.)).children(add_items)),
+                        .when(add_items.is_empty(), |this| {
+                            this.child(
+                                div()
+                                    .px(px(12.))
+                                    .py(px(8.))
+                                    .text_size(px(13.))
+                                    .text_color(rgb(theme::MUTED))
+                                    .child(t.no_matches),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("add-node-list")
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .flex_1()
+                                .min_h(px(0.))
+                                .overflow_y_scroll()
+                                .children(add_items),
+                        ),
                 )
             })
-            .child(
-                div()
-                    .id("stack-scroll")
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .flex_1()
-                    .min_h(px(0.))
-                    .mx(px(10.))
-                    .overflow_y_scroll()
-                    .children(cards),
-            )
             .when_some(self.notice.clone(), |this, notice| {
                 this.child(
                     div()
@@ -2658,14 +3023,53 @@ impl Workspace {
 
     fn right_column(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.t();
-        let mut tabs = Vec::new();
-        for (tab, label) in [
+        let definitions = [
             (PanelTab::Instructions, t.tab_instructions),
             (PanelTab::Code, t.tab_code),
             (PanelTab::Presets, t.tab_presets),
             (PanelTab::Run, t.tab_run),
-        ] {
-            let active = self.panel == tab;
+            (PanelTab::Settings, t.tab_settings),
+            (PanelTab::Plugins, t.tab_plugins),
+        ];
+        let active_index = definitions
+            .iter()
+            .position(|(tab, _)| *tab == self.panel)
+            .unwrap_or(0);
+        let available = (self.right_width - 24.).max(0.);
+        let widths: Vec<f32> = definitions
+            .iter()
+            .map(|(_, label)| label.chars().count() as f32 * 7.0 + 21.0)
+            .collect();
+        let row_width = widths.iter().sum::<f32>() + 4.0 * (widths.len() - 1) as f32;
+        let menu_width = 36.0;
+        let mut kept = vec![true; definitions.len()];
+        if row_width > available {
+            kept.iter_mut().for_each(|visible| *visible = false);
+            kept[active_index] = true;
+            let mut used = widths[active_index];
+            let mut count = 1;
+            let room = (available - menu_width).max(0.);
+            for index in 0..definitions.len() {
+                if kept[index] {
+                    continue;
+                }
+                let next = used + widths[index] + 4.0 * count as f32;
+                if next > room {
+                    break;
+                }
+                used = next;
+                count += 1;
+                kept[index] = true;
+            }
+        }
+        let show_menu = kept.iter().any(|visible| !visible);
+        let mut tabs = Vec::new();
+        for (index, (tab, label)) in definitions.iter().enumerate() {
+            if !kept[index] {
+                continue;
+            }
+            let active = self.panel == *tab;
+            let tab = *tab;
             tabs.push(
                 div()
                     .id(SharedString::from(format!("panel-{label}")))
@@ -2691,50 +3095,53 @@ impl Workspace {
                     })
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.finish_inline_edit(cx);
+                        this.dismiss_overlays();
                         this.panel = tab;
-                        this.panel_more = false;
                         cx.notify();
                     }))
-                    .child(label)
+                    .child(*label)
                     .into_any_element(),
             );
         }
-        tabs.push(
-            div()
-                .id("panel-more")
-                .w(px(32.))
-                .h(px(29.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(8.))
-                .cursor_pointer()
-                .text_color(rgb(
-                    if matches!(self.panel, PanelTab::Settings | PanelTab::Plugins) {
+        if show_menu {
+            tabs.push(div().flex_1().into_any_element());
+            tabs.push(
+                div()
+                    .id("panel-more")
+                    .w(px(32.))
+                    .h(px(29.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .text_color(rgb(if self.panel_more {
                         theme::TEXT
                     } else {
                         theme::MUTED
-                    },
-                ))
-                .bg(rgb(theme::SURFACE_STRONG))
-                .border_1()
-                .border_color(rgb(if self.panel_more {
-                    theme::BORDER
-                } else {
-                    0x00000000
-                }))
-                .child(icon(Icon::Menu, 16.))
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.panel_more = !this.panel_more;
-                    cx.notify();
-                }))
-                .into_any_element(),
-        );
+                    }))
+                    .bg(rgb(theme::SURFACE_STRONG))
+                    .border_1()
+                    .border_color(rgb(if self.panel_more {
+                        theme::BORDER
+                    } else {
+                        0x00000000
+                    }))
+                    .child(icon(Icon::Menu, 16.))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        let opening = !this.panel_more;
+                        this.dismiss_overlays();
+                        this.panel_more = opening;
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            );
+        }
         let mut overflow = Vec::new();
-        for (tab, label) in [
-            (PanelTab::Settings, t.tab_settings),
-            (PanelTab::Plugins, t.tab_plugins),
-        ] {
+        for (index, (tab, label)) in definitions.into_iter().enumerate() {
+            if kept[index] {
+                continue;
+            }
             overflow.push(
                 div()
                     .id(SharedString::from(format!("more-{label}")))
@@ -2751,6 +3158,7 @@ impl Workspace {
                     .hover(|style| style.bg(rgb(theme::FIELD)))
                     .child(label)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.finish_inline_edit(cx);
                         this.panel = tab;
                         this.panel_more = false;
                         cx.notify();
@@ -2767,6 +3175,7 @@ impl Workspace {
             PanelTab::Plugins => self.plugins_panel(cx),
         };
         div()
+            .relative()
             .flex()
             .flex_col()
             .w(px(self.right_width))
@@ -2779,20 +3188,6 @@ impl Workspace {
             .p(px(12.))
             .overflow_hidden()
             .child(div().flex().items_start().gap(px(4.)).children(tabs))
-            .when(self.panel_more, |this| {
-                this.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .p(px(4.))
-                        .rounded(px(12.))
-                        .border_1()
-                        .border_color(rgb(theme::BORDER))
-                        .bg(rgb(theme::SURFACE_STRONG))
-                        .children(overflow),
-                )
-            })
             .child(
                 div()
                     .id("right-scroll")
@@ -2802,13 +3197,29 @@ impl Workspace {
                     .flex_1()
                     .min_h(px(0.))
                     .overflow_y_scroll()
-                    .child(body)
-                    .with_animation(
-                        SharedString::from(format!("panel-body-{}", self.panel as u8)),
-                        Animation::new(Duration::from_millis(140)),
-                        |element, delta| element.opacity(0.4 + 0.6 * delta),
-                    ),
+                    .child(body),
             )
+            .when(self.panel_more && show_menu, |this| {
+                this.child(
+                    div()
+                        .id("panel-menu")
+                        .occlude()
+                        .absolute()
+                        .right(px(12.))
+                        .top(px(46.))
+                        .w(px(160.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .p(px(4.))
+                        .rounded(px(12.))
+                        .border_1()
+                        .border_color(rgb(theme::BORDER_STRONG))
+                        .bg(rgb(theme::SURFACE_STRONG))
+                        .shadow_lg()
+                        .children(overflow),
+                )
+            })
             .into_any_element()
     }
 
@@ -2882,6 +3293,45 @@ impl Workspace {
         } else {
             ""
         };
+        let swap_editing = matches!(self.editing, Some(Editing::SwapSearch));
+        let swap_query = if swap_editing {
+            self.edit_buffer.to_lowercase()
+        } else {
+            self.swap_filter.to_lowercase()
+        };
+        let swap_current = node.node.kind();
+        let swap_entries = [
+            ("folder_reader", t.add_reader),
+            ("upscale", t.add_upscale),
+            ("sharp", t.add_sharp),
+            ("screentone", t.add_screentone),
+            ("resize", t.add_resize),
+            ("level", t.add_level),
+            ("cvt_color", t.add_cvt),
+            ("hyst_norm", t.add_hyst),
+            ("noise", t.add_noise),
+            ("folder_writer", t.add_writer),
+        ]
+        .into_iter()
+        .filter(|(kind, label)| {
+            *kind != swap_current
+                && (swap_query.is_empty()
+                    || label.to_lowercase().contains(&swap_query)
+                    || kind.contains(&swap_query))
+        })
+        .collect::<Vec<_>>();
+        let swap_empty = swap_entries.is_empty();
+        let swap_display = if swap_editing {
+            if self.edit_buffer.is_empty() {
+                format!("{}│", t.search_node)
+            } else {
+                format!("{}│", self.edit_buffer)
+            }
+        } else if swap_query.is_empty() {
+            t.search_node.to_string()
+        } else {
+            self.swap_filter.clone()
+        };
         let findings: Vec<Diagnostic> = diagnostics
             .iter()
             .filter(|diagnostic| diagnostic.node == Some(id))
@@ -2905,7 +3355,12 @@ impl Workspace {
             },
         );
         let drag_label: SharedString = label.clone().into();
-        div()
+        let node_epoch = self
+            .switch_epochs
+            .get(&format!("switch-{id}"))
+            .copied()
+            .unwrap_or(0);
+        let card = div()
             .id(SharedString::from(format!("card-{id}")))
             .relative()
             .flex()
@@ -2961,6 +3416,7 @@ impl Workspace {
                         if matches!(this.editing, Some(Editing::Name(active)) if active == id) {
                             return;
                         }
+                        this.dismiss_overlays();
                         this.select(id, cx);
                         if let Some(item) = this.nodes.iter_mut().find(|item| item.id == id) {
                             item.collapsed = !item.collapsed;
@@ -2983,11 +3439,21 @@ impl Workspace {
                                     label: drag_label.clone(),
                                     position: Point::default(),
                                 },
-                                |info: &DragCard, position, _, cx| {
-                                    cx.new(|_| DragCard {
-                                        position,
-                                        ..info.clone()
-                                    })
+                                {
+                                    let workspace = cx.entity().downgrade();
+                                    move |info: &DragCard, position, _, cx| {
+                                        workspace
+                                            .update(cx, |this, cx| {
+                                                this.dragging = Some(info.id);
+                                                this.drag_epoch = this.drag_epoch.wrapping_add(1);
+                                                cx.notify();
+                                            })
+                                            .ok();
+                                        cx.new(|_| DragCard {
+                                            position,
+                                            ..info.clone()
+                                        })
+                                    }
                                 },
                             ),
                     )
@@ -3046,11 +3512,17 @@ impl Workspace {
                             .text_color(rgb(theme::MUTED))
                             .hover(|style| style.text_color(rgb(theme::TEXT)))
                             .child(icon(Icon::Swap, 14.))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 cx.stop_propagation();
-                                this.swap_menu = (this.swap_menu != Some(id)).then_some(id);
+                                let opening = this.swap_menu != Some(id);
+                                this.swap_menu = opening.then_some(id);
                                 this.swap_filter.clear();
-                                cx.notify();
+                                if opening {
+                                    this.edit_value(Editing::SwapSearch, String::new(), window, cx);
+                                } else {
+                                    this.editing = None;
+                                    cx.notify();
+                                }
                             })),
                     )
                     .child(self.small_button(Icon::Trash, true, cx, move |this, cx| {
@@ -3083,60 +3555,6 @@ impl Workspace {
                             })),
                     ),
             )
-            .when(self.swap_menu == Some(id), |this| {
-                let current = node.node.kind();
-                this.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .mx(px(10.))
-                        .mb(px(6.))
-                        .p(px(4.))
-                        .rounded(px(12.))
-                        .border_1()
-                        .border_color(rgb(theme::BORDER))
-                        .bg(rgb(theme::SURFACE))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(theme::MUTED))
-                                .px(px(6.))
-                                .child(t.swap_pick),
-                        )
-                        .children(
-                            [
-                                ("folder_reader", t.add_reader),
-                                ("upscale", t.add_upscale),
-                                ("sharp", t.add_sharp),
-                                ("screentone", t.add_screentone),
-                                ("resize", t.add_resize),
-                                ("level", t.add_level),
-                                ("cvt_color", t.add_cvt),
-                                ("hyst_norm", t.add_hyst),
-                                ("noise", t.add_noise),
-                                ("folder_writer", t.add_writer),
-                            ]
-                            .into_iter()
-                            .filter(|(kind, _)| *kind != current)
-                            .map(|(kind, label)| {
-                                div()
-                                    .id(SharedString::from(format!("swap-{id}-{kind}")))
-                                    .px(px(8.))
-                                    .py(px(5.))
-                                    .rounded(px(8.))
-                                    .cursor_pointer()
-                                    .text_sm()
-                                    .hover(|style| style.bg(rgb(theme::FIELD)))
-                                    .child(label)
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        this.swap_node(id, kind, cx);
-                                    }))
-                                    .into_any_element()
-                            }),
-                        ),
-                )
-            })
             .when_some(body, |this, body| {
                 this.child(
                     div()
@@ -3163,23 +3581,135 @@ impl Workspace {
                         .child(body),
                 )
             })
+            .when(self.swap_menu == Some(id), |this| {
+                this.child(
+                    div()
+                        .id(SharedString::from(format!("swap-menu-{id}")))
+                        .occlude()
+                        .absolute()
+                        .top(px(38.))
+                        .right(px(40.))
+                        .w(px(220.))
+                        .max_h(px(320.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .p(px(4.))
+                        .rounded(px(12.))
+                        .border_1()
+                        .border_color(rgb(theme::BORDER_STRONG))
+                        .bg(rgb(theme::SURFACE_STRONG))
+                        .shadow_lg()
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("swap-search-{id}")))
+                                .h(px(32.))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .px(px(10.))
+                                .rounded(px(8.))
+                                .border_1()
+                                .border_color(rgb(if swap_editing {
+                                    theme::PRIMARY
+                                } else {
+                                    theme::BORDER
+                                }))
+                                .bg(rgb(theme::FIELD))
+                                .text_size(px(13.))
+                                .text_color(rgb(if swap_query.is_empty() {
+                                    theme::MUTED
+                                } else {
+                                    theme::TEXT
+                                }))
+                                .cursor_text()
+                                .child(icon(Icon::Search, 13.))
+                                .child(swap_display.clone())
+                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    this.edit_value(
+                                        Editing::SwapSearch,
+                                        this.swap_filter.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .when(swap_empty, |this| {
+                            this.child(
+                                div()
+                                    .px(px(12.))
+                                    .py(px(8.))
+                                    .text_size(px(13.))
+                                    .text_color(rgb(theme::MUTED))
+                                    .child(t.no_matches),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("swap-list-{id}")))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .flex_1()
+                                .min_h(px(0.))
+                                .overflow_y_scroll()
+                                .children(swap_entries.into_iter().map(|(kind, label)| {
+                                    div()
+                                        .id(SharedString::from(format!("swap-{id}-{kind}")))
+                                        .px(px(12.))
+                                        .py(px(8.))
+                                        .rounded(px(8.))
+                                        .cursor_pointer()
+                                        .text_size(px(13.))
+                                        .hover(|style| style.bg(rgb(theme::SURFACE_RAISED)))
+                                        .child(label)
+                                        .on_click(cx.listener(
+                                            move |this, _: &ClickEvent, _, cx| {
+                                                this.swap_menu = None;
+                                                this.swap_filter.clear();
+                                                this.editing = None;
+                                                this.swap_node(id, kind, cx);
+                                            },
+                                        ))
+                                        .into_any_element()
+                                })),
+                        ),
+                )
+            });
+        if self.dragging == Some(id) {
+            card.with_animation(
+                SharedString::from(format!("card-drag-{}-{id}", self.drag_epoch)),
+                Animation::new(Duration::from_millis(120)).with_easing(ease_in_out),
+                move |card, delta| {
+                    let base = if node.enabled { 1.0 } else { 0.55 };
+                    card.opacity(base + (0.35 - base) * delta)
+                },
+            )
             .into_any_element()
+        } else if !node.enabled {
+            card.with_animation(
+                SharedString::from(format!("card-disable-{id}-{node_epoch}")),
+                Animation::new(Duration::from_millis(120)).with_easing(ease_in_out),
+                |card, delta| card.opacity(1.0 - 0.45 * delta),
+            )
+            .into_any_element()
+        } else {
+            card.into_any_element()
+        }
     }
 
     fn tool_button(
         &self,
+        id: &'static str,
         icon_name: Icon,
         active: bool,
         enabled: bool,
         cx: &mut Context<Self>,
-        action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> AnyElement {
-        static TOOL_SEQUENCE: std::sync::atomic::AtomicUsize =
-            std::sync::atomic::AtomicUsize::new(0);
-        let id = TOOL_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let action = Arc::new(action);
         let mut element = div()
-            .id(SharedString::from(format!("tool-{id}")))
+            .id(id)
             .size(px(32.))
             .flex()
             .items_center()
@@ -3205,8 +3735,9 @@ impl Workspace {
                     .bg(rgb(theme::SURFACE_RAISED))
                     .text_color(rgb(theme::TEXT))
             });
-            element =
-                element.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| action(this, cx)));
+            element = element.on_click(
+                cx.listener(move |this, _: &ClickEvent, window, cx| action(this, window, cx)),
+            );
         }
         element
             .child(icon_with(
@@ -3225,36 +3756,55 @@ impl Workspace {
         action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
     ) -> AnyElement {
         let action = Arc::new(action);
-        let knob =
-            div()
-                .size(px(13.))
-                .rounded_full()
-                .bg(rgb(if on { 0x0c130d } else { theme::MUTED }));
-        let track = div().flex().items_center();
-        let track = if on {
-            track.child(div().flex_1())
-        } else {
-            track
-        };
-        track
-            .id(id)
+        let key = id.to_string();
+        let epoch = self.switch_epochs.get(&key).copied().unwrap_or(0);
+        let listener = Arc::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            cx.stop_propagation();
+            *this.switch_epochs.entry(key.clone()).or_default() += 1;
+            action(this, cx);
+        }));
+        let click_id = id.clone();
+        let animation_id = SharedString::from(format!("{id}-{on}-{epoch}"));
+        let off_track = rgb(theme::SUNKEN);
+        let off_border = rgb(theme::BORDER_STRONG);
+        let off_knob = rgb(theme::MUTED);
+        let on_track = rgb(theme::PRIMARY);
+        let on_border = rgb(theme::PRIMARY);
+        let on_knob = rgb(0x0c130d);
+        div()
             .w(px(34.))
             .h(px(19.))
-            .p(px(2.))
-            .rounded_full()
-            .cursor_pointer()
-            .bg(rgb(if on { theme::PRIMARY } else { theme::SUNKEN }))
-            .border_1()
-            .border_color(rgb(if on {
-                theme::PRIMARY
-            } else {
-                theme::BORDER_STRONG
-            }))
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                cx.stop_propagation();
-                action(this, cx);
-            }))
-            .child(knob)
+            .flex_shrink_0()
+            .with_animation(
+                animation_id,
+                Animation::new(Duration::from_millis(120)).with_easing(ease_in_out),
+                move |wrapper, delta| {
+                    let progress = if on { delta } else { 1.0 - delta };
+                    let listener = Arc::clone(&listener);
+                    wrapper.child(
+                        div()
+                            .id(click_id.clone())
+                            .relative()
+                            .w(px(34.))
+                            .h(px(19.))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .bg(mix_color(off_track, on_track, progress))
+                            .border_1()
+                            .border_color(mix_color(off_border, on_border, progress))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(2.))
+                                    .left(px(2. + 13. * progress))
+                                    .size(px(13.))
+                                    .rounded_full()
+                                    .bg(mix_color(off_knob, on_knob, progress)),
+                            )
+                            .on_click(move |event, window, cx| listener(event, window, cx)),
+                    )
+                },
+            )
             .into_any_element()
     }
 
@@ -3275,26 +3825,14 @@ impl Workspace {
                     .or(self.source.as_ref())
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| "—".into());
-                rows.push(
-                    div()
-                        .flex()
-                        .items_end()
-                        .gap(px(4.))
-                        .child(div().flex_1().min_w(px(0.)).child(self.editable_row(
-                            t.source_folder,
-                            source,
-                            Editing::ReaderPath(id),
-                            cx,
-                        )))
-                        .child(div().w(px(76.)).child(self.text_button(
-                            t.open_folder,
-                            false,
-                            true,
-                            cx,
-                            |this, cx| this.choose_source(cx),
-                        )))
-                        .into_any_element(),
-                );
+                rows.push(self.path_row(
+                    t.field_path,
+                    source,
+                    Editing::ReaderPath(id),
+                    Icon::Folder,
+                    cx,
+                    |this, cx| this.choose_source(cx),
+                ));
                 rows.push(self.choice_row(t.field_mode, mode, id, ChoiceField::ReaderMode, cx));
                 rows.push(self.flag_row(
                     t.field_recursive,
@@ -3319,26 +3857,14 @@ impl Workspace {
                 target_scale,
                 allow_cpu_upscale,
             } => {
-                rows.push(
-                    div()
-                        .flex()
-                        .items_end()
-                        .gap(px(4.))
-                        .child(div().flex_1().min_w(px(0.)).child(self.editable_row(
-                            t.model,
-                            model_name(model),
-                            Editing::Model(id),
-                            cx,
-                        )))
-                        .child(div().w(px(64.)).h(px(50.)).child(self.text_button(
-                            t.browse,
-                            false,
-                            true,
-                            cx,
-                            move |this, cx| this.choose_model(id, cx),
-                        )))
-                        .into_any_element(),
-                );
+                rows.push(self.path_row(
+                    t.field_model_path,
+                    model_name(model),
+                    Editing::Model(id),
+                    Icon::Upload,
+                    cx,
+                    move |this, cx| this.choose_model(id, cx),
+                ));
                 rows.push(self.flag_row(
                     t.field_own_model,
                     matches!(model, ModelRef::Path(_)),
@@ -3351,9 +3877,9 @@ impl Workspace {
                     self.choice_row(
                         t.field_tiler,
                         if *tiler == Tiler::Exact {
-                            t.tiling_exact
+                            "exact"
                         } else {
-                            t.tiling_max
+                            "max"
                         },
                         id,
                         ChoiceField::Tiler,
@@ -3566,15 +4092,17 @@ impl Workspace {
                         .border_1()
                         .border_color(rgb(theme::BORDER))
                         .bg(rgb(theme::SURFACE_RAISED));
-                    if multi {
-                        group = group.child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(theme::MUTED))
-                                .child((*channel).to_string()),
-                        );
-                    }
+                    group = group.child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::MUTED))
+                            .child(if multi {
+                                (*channel).to_string()
+                            } else {
+                                t.field_channel.to_uppercase()
+                            }),
+                    );
                     group = group
                         .child(self.slider_row(
                             t.field_dot_size,
@@ -3949,26 +4477,14 @@ impl Workspace {
                     .as_ref()
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| "—".into());
-                rows.push(
-                    div()
-                        .flex()
-                        .items_end()
-                        .gap(px(4.))
-                        .child(div().flex_1().min_w(px(0.)).child(self.editable_row(
-                            t.output_folder,
-                            shown,
-                            Editing::WriterPath(id),
-                            cx,
-                        )))
-                        .child(div().w(px(64.)).h(px(50.)).child(self.text_button(
-                            t.browse,
-                            false,
-                            true,
-                            cx,
-                            |this, cx| this.choose_output(cx),
-                        )))
-                        .into_any_element(),
-                );
+                rows.push(self.path_row(
+                    t.field_path,
+                    shown,
+                    Editing::WriterPath(id),
+                    Icon::Folder,
+                    cx,
+                    |this, cx| this.choose_output(cx),
+                ));
                 rows.push(self.choice_row(
                     t.field_format,
                     match format {
@@ -4019,43 +4535,26 @@ impl Workspace {
                         )
                         .into_any_element(),
                 );
-                if let Some(psd) = psd {
-                    rows.push(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
-                            .child(self.field_label(t.field_psd_source))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_end()
-                                    .gap(px(4.))
-                                    .child(div().flex_1().min_w(px(0.)).child(self.editable_row(
-                                        t.source_folder,
-                                        psd.source_path.clone(),
-                                        Editing::PsdSource(id),
-                                        cx,
-                                    )))
-                                    .child(div().w(px(64.)).h(px(50.)).child(self.text_button(
-                                        t.browse,
-                                        false,
-                                        true,
-                                        cx,
-                                        move |this, cx| this.choose_psd_source(id, cx),
-                                    ))),
-                            )
-                            .into_any_element(),
-                    );
-                    if psd.enabled {
-                        rows.push(self.flag_row(
-                            t.field_psd_delete,
-                            psd.delete_originals,
-                            id,
-                            FlagField::PsdDelete,
-                            cx,
-                        ));
-                    }
+                let psd_source = psd
+                    .as_ref()
+                    .map(|psd| psd.source_path.clone())
+                    .unwrap_or_default();
+                rows.push(self.path_row(
+                    t.field_psd_source,
+                    psd_source,
+                    Editing::PsdSource(id),
+                    Icon::Folder,
+                    cx,
+                    move |this, cx| this.choose_psd_source(id, cx),
+                ));
+                if psd.as_ref().is_some_and(|psd| psd.enabled) {
+                    rows.push(self.flag_row(
+                        t.field_psd_delete,
+                        psd.as_ref().is_some_and(|psd| psd.delete_originals),
+                        id,
+                        FlagField::PsdDelete,
+                        cx,
+                    ));
                 }
                 rows.push(self.flag_row(
                     t.field_clean_before,
@@ -4077,7 +4576,10 @@ impl Workspace {
 
     fn field_label(&self, label: &'static str) -> AnyElement {
         div()
-            .text_xs()
+            .mb(px(4.))
+            .text_size(px(11.))
+            .line_height(px(16.))
+            .font_weight(FontWeight::SEMIBOLD)
             .text_color(rgb(theme::MUTED))
             .child(label.to_uppercase())
             .into_any_element()
@@ -4105,13 +4607,18 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn editable_row(
+    fn path_row(
         &self,
         label: &'static str,
         value: String,
         editing: Editing,
+        picker: Icon,
         cx: &mut Context<Self>,
+        action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
     ) -> AnyElement {
+        let active = self.editing == Some(editing.clone());
+        let empty = value.is_empty() || value == "—";
+        let action = Arc::new(action);
         div()
             .flex()
             .flex_col()
@@ -4119,29 +4626,54 @@ impl Workspace {
             .child(self.field_label(label))
             .child(
                 div()
+                    .id(SharedString::from(format!("path-{editing:?}")))
                     .w_full()
-                    .h(px(30.))
-                    .id(SharedString::from(format!("editable-{label}")))
+                    .h(px(32.))
                     .flex()
                     .items_center()
-                    .gap(px(6.))
-                    .px(px(9.))
-                    .rounded(px(12.))
+                    .gap(px(8.))
+                    .px(px(10.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(if active {
+                        theme::PRIMARY
+                    } else {
+                        theme::BORDER
+                    }))
                     .bg(rgb(theme::FIELD))
                     .text_sm()
-                    .cursor_pointer()
                     .child(
                         div()
+                            .id(SharedString::from(format!("path-text-{editing:?}")))
                             .flex_1()
-                            .child(if self.editing == Some(editing.clone()) {
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .cursor_text()
+                            .text_color(rgb(if empty { theme::MUTED } else { theme::TEXT }))
+                            .child(if active {
                                 format!("{}│", self.edit_buffer)
                             } else {
                                 value
-                            }),
+                            })
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                let editing = editing.clone();
+                                this.begin_edit(editing, window, cx);
+                            })),
                     )
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.begin_edit(editing.clone(), window, cx)
-                    })),
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("path-pick-{label}")))
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .text_color(rgb(theme::MUTED))
+                            .hover(|style| style.text_color(rgb(theme::TEXT)))
+                            .child(icon(picker, 14.))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.finish_inline_edit(cx);
+                                action(this, cx);
+                            })),
+                    ),
             )
             .into_any_element()
     }
@@ -4287,27 +4819,19 @@ impl Workspace {
         maximum: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        const SEGMENTS: usize = 24;
+        const SEGMENTS: usize = 100;
         let current = value.parse::<f32>().unwrap_or(minimum);
         let fraction = ((current - minimum) / (maximum - minimum)).clamp(0.0, 1.0);
-        let filled = (fraction * SEGMENTS as f32).round() as usize;
-        let mut segments = Vec::new();
+        let mut hits = Vec::new();
         for index in 0..SEGMENTS {
             let next = minimum + (maximum - minimum) * (index as f32 + 0.5) / SEGMENTS as f32;
             let text = fmt_f32(next);
-            segments.push(
+            hits.push(
                 div()
                     .id(SharedString::from(format!("slide-{id}-{field:?}-{index}")))
                     .flex_1()
-                    .h(px(6.))
-                    .rounded_full()
+                    .h_full()
                     .cursor_pointer()
-                    .bg(rgb(if index < filled {
-                        theme::PRIMARY
-                    } else {
-                        theme::SUNKEN
-                    }))
-                    .hover(|style| style.bg(rgb(theme::BORDER_STRONG)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.finish_inline_edit(cx);
                         if let Some(node) = this.nodes.iter_mut().find(|node| node.id == id) {
@@ -4330,12 +4854,60 @@ impl Workspace {
                     .gap(px(8.))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(2.))
+                            .relative()
+                            .h(px(18.))
                             .flex_1()
                             .min_w(px(0.))
-                            .children(segments),
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(0.))
+                                    .right(px(0.))
+                                    .top(px(7.))
+                                    .h(px(4.))
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(rgb(theme::BORDER))
+                                    .bg(rgb(theme::SUNKEN)),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(0.))
+                                    .top(px(7.))
+                                    .h(px(4.))
+                                    .w(relative(fraction))
+                                    .rounded_full()
+                                    .bg(rgb(theme::PRIMARY)),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(relative(fraction))
+                                    .top(px(2.))
+                                    .w(px(0.))
+                                    .flex()
+                                    .justify_center()
+                                    .child(
+                                        div()
+                                            .size(px(14.))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .border_2()
+                                            .border_color(rgb(theme::PRIMARY))
+                                            .bg(rgb(theme::SURFACE_STRONG)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(0.))
+                                    .right(px(0.))
+                                    .top(px(0.))
+                                    .h_full()
+                                    .flex()
+                                    .children(hits),
+                            ),
                     )
                     .child(
                         div()
@@ -4504,15 +5076,14 @@ impl Workspace {
     }
 
     fn choice_options(&self, field: ChoiceField) -> Vec<String> {
-        let t = self.t();
         let values: Vec<&str> = match field {
-            ChoiceField::ReaderMode => vec!["gray", "rgb", "dynamic"],
-            ChoiceField::Dtype => vec!["F32"],
-            ChoiceField::Tiler => vec![t.tiling_max, t.tiling_exact],
+            ChoiceField::ReaderMode => vec!["rgb", "gray", "dynamic"],
+            ChoiceField::Dtype => vec!["F32", "F16", "BF16"],
+            ChoiceField::Tiler => vec!["exact", "no_tiling"],
             ChoiceField::CannyType => vec!["normal", "invert", "unsharp"],
             ChoiceField::ScreentoneMode => vec!["gray", "rgb", "hsv", "cmyk"],
-            ChoiceField::DotTypeAt(_) => vec!["circle", "cross", "ellipse", "line", "invline"],
-            ChoiceField::ResizeType => vec!["width", "height", "percent", "absolute"],
+            ChoiceField::DotTypeAt(_) => vec!["circle", "line", "cross", "ellipse", "invline"],
+            ChoiceField::ResizeType => vec!["width", "height", "absolute", "percent"],
             ChoiceField::ResizeFilter => vec![
                 "nearest",
                 "box",
@@ -4548,10 +5119,10 @@ impl Workspace {
                 "dpid_0.75",
                 "dpid_1",
             ],
-            ChoiceField::NoiseMode => vec!["rgb", "gray", "chrome"],
+            ChoiceField::NoiseMode => vec!["gray", "rgb", "chrome"],
             ChoiceField::WriterFormat => vec!["png", "jpeg"],
             ChoiceField::PsdFit => vec!["original", "fit", "cover", "stretch"],
-            ChoiceField::CvtType => vec!["rgb2gray2020", "rgb2gray709", "rgb2gray", "gray2rgb"],
+            ChoiceField::CvtType => vec!["RGB2Gray", "RGB2Gray709", "RGB2Gray2020", "Gray2RGB"],
         };
         values.into_iter().map(str::to_string).collect()
     }
@@ -4564,12 +5135,12 @@ impl Workspace {
     ) -> AnyElement {
         div()
             .id(SharedString::from(format!("add-{label}")))
-            .px(px(8.))
-            .py(px(4.))
-            .text_xs()
+            .px(px(12.))
+            .py(px(8.))
+            .text_size(px(13.))
             .rounded(px(8.))
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(theme::FIELD)))
+            .hover(|s| s.bg(rgb(theme::SURFACE_RAISED)))
             .child(label)
             .on_click(
                 cx.listener(move |this, _: &ClickEvent, _, cx| this.add_node(node.clone(), cx)),
@@ -4715,6 +5286,7 @@ impl Workspace {
             .iter()
             .find(|(id, _)| *id == self.active_preset)
             .map(|(_, name)| name.clone())
+            .or_else(|| choices.first().map(|(_, name)| name.clone()))
             .unwrap_or_else(|| match self.locale {
                 Locale::En => "Custom".to_string(),
                 Locale::Ru => "Свой".to_string(),
@@ -4736,6 +5308,7 @@ impl Workspace {
                 .child(icon_with(button_icon, 16., theme::TEXT))
         };
         div()
+            .relative()
             .flex()
             .flex_col()
             .flex_1()
@@ -4758,8 +5331,8 @@ impl Workspace {
                                 div()
                                     .id("code-preset")
                                     .h(px(32.))
-                                    .w(px(180.))
-                                    .flex_shrink_0()
+                                    .flex_1()
+                                    .min_w(px(0.))
                                     .flex()
                                     .items_center()
                                     .justify_between()
@@ -4782,7 +5355,9 @@ impl Workspace {
                                             .child(icon(Icon::ChevronDown, 12.)),
                                     )
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.preset_menu = !this.preset_menu;
+                                        let opening = !this.preset_menu;
+                                        this.dismiss_overlays();
+                                        this.preset_menu = opening;
                                         cx.notify();
                                     })),
                             ),
@@ -4833,38 +5408,6 @@ impl Workspace {
                             )),
                     ),
             )
-            .when(self.preset_menu, |this| {
-                this.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .p(px(4.))
-                        .rounded(px(12.))
-                        .border_1()
-                        .border_color(rgb(theme::BORDER))
-                        .bg(rgb(theme::SURFACE_STRONG))
-                        .children(choices.into_iter().map(|(id, name)| {
-                            let active = self.active_preset == id;
-                            let apply_id = id.clone();
-                            div()
-                                .id(SharedString::from(format!("code-preset-{id}")))
-                                .px(px(12.))
-                                .py(px(8.))
-                                .rounded(px(8.))
-                                .cursor_pointer()
-                                .text_sm()
-                                .text_color(rgb(if active { theme::PRIMARY } else { theme::TEXT }))
-                                .hover(|style| style.bg(rgb(theme::SURFACE_STRONG)))
-                                .child(name)
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    this.preset_menu = false;
-                                    this.load_preset_id(&apply_id, cx);
-                                }))
-                                .into_any_element()
-                        })),
-                )
-            })
             .child(
                 div()
                     .id("code-body")
@@ -4884,19 +5427,57 @@ impl Workspace {
                     .line_height(px(19.5))
                     .font_family("monospace")
                     .text_color(rgb(theme::TEXT))
-                    .cursor_pointer()
-                    .child(highlighted_code(&text))
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        if !matches!(this.editing, Some(Editing::Code)) {
-                            this.edit_value(
-                                Editing::Code,
-                                parity::config_json(&this.nodes),
-                                window,
-                                cx,
-                            );
-                        }
-                    })),
+                    .child(highlighted_code(&text)),
             )
+            .when_some(self.notice.clone(), |this, notice| {
+                this.child(
+                    div()
+                        .text_size(px(13.))
+                        .line_height(px(17.55))
+                        .text_color(rgb(theme::MUTED))
+                        .child(notice),
+                )
+            })
+            .when(self.preset_menu, |this| {
+                this.child(
+                    div()
+                        .id("preset-menu")
+                        .occlude()
+                        .absolute()
+                        .left(px(48.))
+                        .top(px(48.))
+                        .w(px(240.))
+                        .max_h(px(320.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .p(px(4.))
+                        .rounded(px(12.))
+                        .border_1()
+                        .border_color(rgb(theme::BORDER_STRONG))
+                        .bg(rgb(theme::SURFACE_STRONG))
+                        .shadow_lg()
+                        .children(choices.into_iter().map(|(id, name)| {
+                            let active = self.active_preset == id;
+                            let apply_id = id.clone();
+                            div()
+                                .id(SharedString::from(format!("code-preset-{id}")))
+                                .px(px(12.))
+                                .py(px(8.))
+                                .rounded(px(8.))
+                                .cursor_pointer()
+                                .text_sm()
+                                .text_color(rgb(if active { theme::PRIMARY } else { theme::TEXT }))
+                                .hover(|style| style.bg(rgb(theme::SURFACE_RAISED)))
+                                .child(name)
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.preset_menu = false;
+                                    this.load_preset_id(&apply_id, cx);
+                                }))
+                                .into_any_element()
+                        })),
+                )
+            })
             .into_any_element()
     }
 
@@ -4981,7 +5562,7 @@ impl Workspace {
         let mut name_field = div()
             .id("preset-name")
             .flex_1()
-            .h(px(30.))
+            .h(px(32.))
             .flex()
             .items_center()
             .px(px(10.))
@@ -5007,8 +5588,8 @@ impl Workspace {
         let can_save = !self.preset_name.trim().is_empty();
         let mut save = div()
             .id("preset-save")
-            .h(px(30.))
-            .px(px(12.))
+            .h(px(32.))
+            .px(px(16.))
             .flex()
             .items_center()
             .rounded(px(8.))
@@ -5041,6 +5622,26 @@ impl Workspace {
                     .gap(px(8.))
                     .child(name_field)
                     .child(save.child(t.preset_save)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .text_size(px(13.))
+                    .text_color(rgb(theme::MUTED))
+                    .child(div().flex_1().min_w(px(0.)).child(t.preset_local_note))
+                    .child(
+                        div()
+                            .id("preset-reload")
+                            .cursor_pointer()
+                            .text_color(rgb(theme::MUTED))
+                            .hover(|style| style.text_color(rgb(theme::TEXT)))
+                            .child(icon(Icon::Refresh, 14.))
+                            .on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.reload_presets(cx)),
+                            ),
+                    ),
             )
             .children(rows)
             .when(!self.preset_store.hidden_stock.is_empty(), |this| {
@@ -5080,12 +5681,6 @@ impl Workspace {
                     ),
                 )
             })
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .text_color(rgb(theme::MUTED))
-                    .child(t.preset_local_note),
-            )
             .into_any_element()
     }
 
@@ -5127,7 +5722,13 @@ impl Workspace {
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.load_preset_id(&apply_id, cx);
                     }))
-                    .child(div().text_sm().text_color(rgb(theme::TEXT)).child(name))
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::TEXT))
+                            .child(name),
+                    )
                     .child(
                         div()
                             .text_size(px(13.))
@@ -5229,6 +5830,27 @@ impl Workspace {
     fn restore_stock_presets(&mut self, cx: &mut Context<Self>) {
         self.preset_store.restore_stock();
         self.persist_presets();
+        cx.notify();
+    }
+
+    fn reload_presets(&mut self, cx: &mut Context<Self>) {
+        match preset_store::load_from(&preset_store::path()) {
+            Ok(store) => {
+                self.preset_store = store;
+                if !self.active_preset.is_empty()
+                    && self.preset_store.user(&self.active_preset).is_none()
+                    && !StockPreset::all()
+                        .iter()
+                        .any(|preset| preset.id() == self.active_preset)
+                {
+                    self.active_preset.clear();
+                }
+                self.notice = None;
+            }
+            Err(error) => {
+                self.notice = Some(format!("{}: {error}", self.t().preset_error));
+            }
+        }
         cx.notify();
     }
 
@@ -5399,17 +6021,7 @@ impl Workspace {
             .unwrap_or_else(|| t.run_no_model.to_string());
         let mut progress_children = Vec::new();
         if let Some(running) = &self.running {
-            let fraction = if running.total == 0 {
-                0.0
-            } else {
-                let within = if running.tiles_total == 0 {
-                    0.0
-                } else {
-                    running.tiles_done as f32 / running.tiles_total as f32
-                };
-                ((running.file.saturating_sub(1) as f32 + within) / running.total as f32)
-                    .clamp(0.0, 1.0)
-            };
+            let fraction = running.progress_to;
             let mut chips = vec![
                 format!("{} / {}", running.file.max(1), running.total.max(1)),
                 stage_label(running.stage, self.locale).to_string(),
@@ -5424,19 +6036,30 @@ impl Workspace {
                 chips.push(running.current.clone());
             }
             chips.push(format!("{:.1}s", running.started.elapsed().as_secs_f32()));
+            let from_fraction = running.progress_from;
+            let to_fraction = fraction;
+            let bucket = (to_fraction * 50.0).round() as u32;
+            let bar_id = SharedString::from(format!("run-bar-{}-{bucket}", self.run_seq));
             progress_children.push(
                 div()
-                    .h(px(6.))
+                    .h(px(8.))
                     .w_full()
                     .overflow_hidden()
-                    .rounded_full()
-                    .bg(rgb(theme::SUNKEN))
-                    .child(
-                        div()
-                            .h_full()
-                            .w(relative(fraction))
-                            .rounded_full()
-                            .bg(rgb(theme::PRIMARY)),
+                    .rounded(px(4.))
+                    .bg(rgb(theme::SURFACE_RAISED))
+                    .with_animation(
+                        bar_id,
+                        Animation::new(Duration::from_millis(200)),
+                        move |track, delta| {
+                            let value = from_fraction + (to_fraction - from_fraction) * delta;
+                            track.child(
+                                div()
+                                    .h_full()
+                                    .w(relative(value))
+                                    .rounded(px(4.))
+                                    .bg(rgb(theme::PRIMARY)),
+                            )
+                        },
                     )
                     .into_any_element(),
             );
@@ -5511,6 +6134,46 @@ impl Workspace {
             );
         }
 
+        let model_rows: Vec<AnyElement> = if self.models_open {
+            stock_model_names()
+                .iter()
+                .map(|name| {
+                    let name = *name;
+                    let found = self
+                        .models
+                        .iter()
+                        .any(|path| path.file_stem().is_some_and(|stem| stem == name));
+                    let mut row = div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_size(px(12.))
+                        .child(div().flex_1().min_w(px(0.)).child(name.to_string()))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(rgb(if found { theme::SUCCESS } else { theme::MUTED }))
+                                .child(if found {
+                                    t.model_available
+                                } else {
+                                    t.model_missing
+                                }),
+                        );
+                    if !found {
+                        row = row.child(self.text_button(
+                            t.install_model,
+                            false,
+                            true,
+                            cx,
+                            move |this, cx| this.install_model(name, cx),
+                        ));
+                    }
+                    row.into_any_element()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let result_controls = self.preview_zoom_controls(cx);
         let source_controls = self.preview_zoom_controls(cx);
         let compare_controls = self.preview_compare_controls(cx);
@@ -5820,11 +6483,24 @@ impl Workspace {
                                 .pb(px(8.))
                                 .text_size(px(12.))
                                 .text_color(rgb(theme::MUTED))
-                                .children(
-                                    self.run_log
-                                        .iter()
-                                        .map(|line| div().child(line.clone()).into_any_element()),
-                                ),
+                                .children(self.run_log.iter().map(|line| {
+                                    let color = if line.starts_with("error")
+                                        || line.starts_with("plugin error")
+                                        || line.starts_with("failed")
+                                    {
+                                        theme::DANGER
+                                    } else if line.starts_with("ok")
+                                        || line.starts_with("plugin ok")
+                                    {
+                                        theme::SUCCESS
+                                    } else {
+                                        theme::MUTED
+                                    };
+                                    div()
+                                        .text_color(rgb(color))
+                                        .child(line.clone())
+                                        .into_any_element()
+                                })),
                         ),
                 )
             })
@@ -5836,8 +6512,8 @@ impl Workspace {
                     .pt(px(4.))
                     .border_t_1()
                     .border_color(rgb(theme::BORDER))
-                    .child(self.info_row(t.source_folder, source))
-                    .child(self.info_row(t.output_folder, output))
+                    .child(self.info_row(t.field_path, source))
+                    .child(self.info_row(t.field_path, output))
                     .child(self.info_row(t.model, model))
                     .child(
                         div()
@@ -5881,7 +6557,33 @@ impl Workspace {
                                 cx,
                                 |this, cx| this.reveal_models(cx),
                             )),
-                    ),
+                    )
+                    .child(
+                        div()
+                            .id("models-disclosure")
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_size(px(13.))
+                            .text_color(rgb(theme::MUTED))
+                            .cursor_pointer()
+                            .child(icon(
+                                if self.models_open {
+                                    Icon::ChevronDown
+                                } else {
+                                    Icon::ChevronRight
+                                },
+                                14.,
+                            ))
+                            .child(t.model_catalogue)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.models_open = !this.models_open;
+                                cx.notify();
+                            })),
+                    )
+                    .when(!model_rows.is_empty(), |this| {
+                        this.child(div().flex().flex_col().gap(px(4.)).children(model_rows))
+                    }),
             )
             .child(preview)
             .into_any_element()
@@ -5942,268 +6644,617 @@ impl Workspace {
     }
 
     fn plugins_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let t = self.t();
+        let p = i18n::plugin_strings(self.locale);
+        let mut installed = Vec::new();
+        for plugin in self.plugin_store.installed.clone() {
+            installed.push(self.plugin_row(&plugin, cx));
+        }
+        let preview = self.plugin_preview.clone().map(|preview| {
+            let existing_version = self
+                .plugin_store
+                .get(&preview.manifest.id)
+                .map(|plugin| plugin.manifest.version.clone());
+            let updating = existing_version.is_some();
+            let manifest = &preview.manifest;
+            let description = manifest
+                .descriptions
+                .get(self.locale.id())
+                .cloned()
+                .or_else(|| manifest.description.clone());
+            let mut caps = Vec::new();
+            for cap in &manifest.caps {
+                let granted = !self.plugin_denied.iter().any(|denied| denied == cap);
+                let cap_for_click = cap.clone();
+                caps.push(
+                    div()
+                        .id(SharedString::from(format!("plugin-cap-{cap}")))
+                        .flex()
+                        .items_start()
+                        .gap(px(8.))
+                        .text_size(px(13.))
+                        .line_height(px(17.55))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            if let Some(index) = this
+                                .plugin_denied
+                                .iter()
+                                .position(|item| item == &cap_for_click)
+                            {
+                                this.plugin_denied.remove(index);
+                            } else {
+                                this.plugin_denied.push(cap_for_click.clone());
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .w(px(14.))
+                                .h(px(14.))
+                                .flex_shrink_0()
+                                .mt(px(1.))
+                                .rounded(px(2.))
+                                .border_1()
+                                .border_color(rgb(theme::BORDER_STRONG))
+                                .bg(rgb(if granted {
+                                    theme::SURFACE
+                                } else {
+                                    theme::FIELD
+                                }))
+                                .text_size(px(11.))
+                                .text_color(rgb(theme::TEXT))
+                                .child(if granted { "✓" } else { "" }),
+                        )
+                        .child(div().child(format!(
+                            "{cap} — {}",
+                            i18n::plugin_capability(self.locale, cap)
+                        )))
+                        .into_any_element(),
+                );
+            }
+            let install_label = if updating { p.update } else { p.install };
+            let source = preview.source.display().to_string();
+            let hash = manifest.integrity.clone().unwrap_or_else(|| "—".into());
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .p(px(12.))
+                .rounded(px(12.))
+                .border_1()
+                .border_color(rgb(theme::BORDER_STRONG))
+                .bg(rgb(theme::SUNKEN))
+                .child(
+                    div()
+                        .text_size(px(15.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(if updating {
+                            p.consent_update
+                        } else {
+                            p.consent_title
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_baseline()
+                        .gap(px(8.))
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(manifest.name.clone())
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::NORMAL)
+                                .text_color(rgb(theme::MUTED))
+                                .child(manifest.id.clone()),
+                        ),
+                )
+                .when_some(description, |this, text| {
+                    this.child(
+                        div()
+                            .text_size(px(13.))
+                            .line_height(px(17.55))
+                            .text_color(rgb(theme::MUTED))
+                            .child(text),
+                    )
+                })
+                .child(fact_row(p.source, source))
+                .child(fact_row(
+                    p.version,
+                    match &existing_version {
+                        Some(from) => format!("{from} → {}", manifest.version),
+                        None => manifest.version.clone(),
+                    },
+                ))
+                .child(fact_row(
+                    p.runs_in,
+                    plugin_sandbox_label(self.locale, manifest.sandbox),
+                ))
+                .child(fact_row(p.hash, hash))
+                .child(
+                    div()
+                        .pt(px(4.))
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::MUTED))
+                        .child(p.grants),
+                )
+                .children(caps)
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .line_height(px(17.55))
+                        .text_color(rgb(theme::WARNING))
+                        .child(p.warning),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .id("plugin-install")
+                                .h(px(32.))
+                                .px(px(14.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(8.))
+                                .bg(rgb(theme::PRIMARY))
+                                .border_1()
+                                .border_color(rgb(theme::PRIMARY))
+                                .text_sm()
+                                .cursor_pointer()
+                                .child(install_label)
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.confirm_plugin_install(cx)
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("plugin-cancel")
+                                .h(px(32.))
+                                .px(px(14.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(8.))
+                                .bg(rgb(theme::SURFACE_RAISED))
+                                .border_1()
+                                .border_color(rgb(theme::BORDER))
+                                .text_sm()
+                                .cursor_pointer()
+                                .child(p.cancel)
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.plugin_preview = None;
+                                    this.plugin_denied.clear();
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .into_any_element()
+        });
+        let path_text = if self.plugin_path_text.is_empty() {
+            p.choose_manifest.to_string()
+        } else {
+            self.plugin_path_text.clone()
+        };
+        let path_color = if self.plugin_path_text.is_empty() {
+            theme::MUTED
+        } else {
+            theme::TEXT
+        };
         div()
             .flex()
             .flex_col()
-            .gap(px(8.))
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(t.tab_plugins),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(theme::MUTED))
-                    .child(t.plugin_page_note),
-            )
+            .gap(px(12.))
             .child(
                 div()
                     .flex()
-                    .gap(px(6.))
+                    .flex_col()
+                    .gap(px(4.))
                     .child(
-                        self.text_button(t.check_plugin, false, true, cx, |this, cx| {
-                            this.check_plugin(cx)
-                        }),
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::MUTED))
+                            .child(p.install_title),
                     )
-                    .child(self.text_button(
-                        t.apply_plugin,
-                        true,
-                        !self.plugin_pending,
-                        cx,
-                        |this, cx| this.apply_plugin(cx),
-                    )),
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .id("plugin-manifest")
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .h(px(32.))
+                                    .flex()
+                                    .items_center()
+                                    .px(px(10.))
+                                    .rounded(px(8.))
+                                    .border_1()
+                                    .border_color(rgb(theme::BORDER))
+                                    .bg(rgb(theme::FIELD))
+                                    .text_size(px(13.))
+                                    .overflow_hidden()
+                                    .text_color(rgb(path_color))
+                                    .cursor_pointer()
+                                    .child(path_text)
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.choose_plugin_manifest(None, cx)
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("plugin-check")
+                                    .h(px(32.))
+                                    .px(px(14.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(8.))
+                                    .bg(rgb(theme::SURFACE_RAISED))
+                                    .border_1()
+                                    .border_color(rgb(theme::BORDER))
+                                    .text_sm()
+                                    .cursor_pointer()
+                                    .child(p.check)
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.choose_plugin_manifest(None, cx)
+                                    })),
+                            ),
+                    ),
             )
-            .when(self.plugin_pending, |this| {
+            .when_some(preview, |this, preview| this.child(preview))
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::MUTED))
+                    .child(p.list_title),
+            )
+            .when(installed.is_empty(), |this| {
                 this.child(
                     div()
-                        .text_xs()
+                        .text_size(px(13.))
                         .text_color(rgb(theme::MUTED))
-                        .child(t.plugin_applied),
+                        .child(p.list_empty),
                 )
             })
+            .children(installed)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .id("plugin-catalog")
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_size(px(13.))
+                            .text_color(rgb(theme::MUTED))
+                            .cursor_pointer()
+                            .child(icon(
+                                if self.plugin_catalog_open {
+                                    Icon::ChevronDown
+                                } else {
+                                    Icon::ChevronRight
+                                },
+                                14.,
+                            ))
+                            .child(p.catalog_title)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.plugin_catalog_open = !this.plugin_catalog_open;
+                                cx.notify();
+                            })),
+                    )
+                    .when(self.plugin_catalog_open, |this| {
+                        this.child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(rgb(theme::MUTED))
+                                .child(p.catalog_unavailable),
+                        )
+                    }),
+            )
             .into_any_element()
     }
 
-    fn check_plugin(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = pick_plugin_manifest(self.t().check_plugin) else {
+    fn plugin_row(&mut self, plugin: &InstalledPlugin, cx: &mut Context<Self>) -> AnyElement {
+        let p = i18n::plugin_strings(self.locale);
+        let manifest = &plugin.manifest;
+        let id = manifest.id.clone();
+        let toggle_id = id.clone();
+        let remove_id = id.clone();
+        let update_id = id.clone();
+        let enabled = plugin.enabled;
+        let page = manifest.sandbox == compat::Sandbox::Page;
+        let worker_granted = plugin.granted.iter().any(|cap| cap == "pipeline");
+        let state = if page {
+            p.needs_host
+        } else if enabled && worker_granted {
+            p.state_active
+        } else {
+            p.state_off
+        };
+        let state_color = if page {
+            theme::WARNING
+        } else if enabled && worker_granted {
+            theme::SUCCESS
+        } else {
+            theme::MUTED
+        };
+        let description = manifest
+            .descriptions
+            .get(self.locale.id())
+            .cloned()
+            .or_else(|| manifest.description.clone());
+        let cached = plugin.cached_manifest.is_file();
+        let description_text = match (description, page) {
+            (Some(text), _) => text,
+            (None, true) => p.in_page.to_string(),
+            (None, false) => p.in_worker.to_string(),
+        };
+        let mut chips = Vec::new();
+        chips.push(
+            div()
+                .px(px(8.))
+                .py(px(1.))
+                .rounded(px(8.))
+                .bg(rgb(theme::SURFACE_RAISED))
+                .text_size(px(12.))
+                .text_color(rgb(theme::MUTED))
+                .child(match manifest.sandbox {
+                    compat::Sandbox::Worker => "worker",
+                    compat::Sandbox::Page => "page",
+                })
+                .into_any_element(),
+        );
+        for cap in &plugin.granted {
+            chips.push(
+                div()
+                    .px(px(8.))
+                    .py(px(1.))
+                    .rounded(px(8.))
+                    .bg(rgb(theme::SURFACE_RAISED))
+                    .text_size(px(12.))
+                    .text_color(rgb(theme::MUTED))
+                    .child(cap.clone())
+                    .into_any_element(),
+            );
+        }
+        let switch = self.switch_control(
+            enabled,
+            SharedString::from(format!("plugin-switch-{id}")),
+            cx,
+            move |this, cx| this.toggle_plugin(&toggle_id, !enabled, cx),
+        );
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .p(px(8.))
+            .px(px(12.))
+            .rounded(px(12.))
+            .border_1()
+            .border_color(rgb(if !cached {
+                theme::DANGER
+            } else if page {
+                theme::BORDER
+            } else if enabled && worker_granted {
+                theme::SUCCESS
+            } else {
+                theme::BORDER
+            }))
+            .bg(rgb(theme::SURFACE_STRONG))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_wrap()
+                            .items_baseline()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(manifest.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(rgb(theme::MUTED))
+                                    .child(manifest.version.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(13.))
+                            .text_color(rgb(state_color))
+                            .child(state),
+                    )
+                    .child(switch)
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("plugin-remove-{id}")))
+                            .flex_shrink_0()
+                            .p(px(4.))
+                            .rounded(px(8.))
+                            .cursor_pointer()
+                            .text_color(rgb(theme::MUTED))
+                            .hover(|style| style.text_color(rgb(theme::DANGER)))
+                            .child(icon(Icon::Trash, 13.))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.remove_plugin(&remove_id, cx)
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(rgb(theme::MUTED))
+                    .child(format!("{} · {}", manifest.id, plugin.source)),
+            )
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .line_height(px(17.55))
+                    .text_color(rgb(theme::MUTED))
+                    .child(description_text),
+            )
+            .when(page, |this| {
+                this.child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(rgb(theme::WARNING))
+                        .child(p.needs_host),
+                )
+            })
+            .when(!cached, |this| {
+                this.child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(rgb(theme::DANGER))
+                        .child(p.cached_missing),
+                )
+            })
+            .child(div().flex().flex_wrap().gap(px(4.)).children(chips))
+            .child(
+                div()
+                    .id(SharedString::from(format!("plugin-update-{id}")))
+                    .cursor_pointer()
+                    .text_size(px(13.))
+                    .text_color(rgb(theme::MUTED))
+                    .underline()
+                    .hover(|style| style.text_color(rgb(theme::TEXT)))
+                    .child(p.update_link)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.choose_plugin_manifest(Some(update_id.clone()), cx)
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn choose_plugin_manifest(&mut self, expected_id: Option<String>, cx: &mut Context<Self>) {
+        let t = self.t();
+        let p = i18n::plugin_strings(self.locale);
+        let Some(path) = pick_plugin_manifest(t.apply_plugin) else {
             return;
         };
-        let size = std::fs::metadata(&path).map(|data| data.len()).unwrap_or(0);
-        if size > compat::MAX_MANIFEST_BYTES as u64 {
-            self.notice = Some(format!(
-                "{} {}",
-                self.t().plugin_manifest_error,
-                compat::ManifestError::TooLarge(size as usize)
-            ));
-            cx.notify();
-            return;
-        }
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
+        let path = absolute_path(&path);
+        self.plugin_path_text = path.display().to_string();
+        let manifest = match plugin_store::read_manifest(&path) {
+            Ok(manifest) => manifest,
             Err(error) => {
-                self.notice = Some(format!("{}: {error}", self.t().plugin_manifest_error));
+                self.notice = Some(format!("{}{error}", p.manifest_error));
+                self.plugin_preview = None;
                 cx.notify();
                 return;
             }
         };
-        self.notice = Some(match compat::parse_manifest(&text) {
-            Ok(manifest) => format!(
-                "{} {} · {} {}",
-                self.t().plugin_manifest_ok,
-                manifest.name,
-                self.t().plugin_requires,
-                i18n::host_text(self.locale, compat::host_requirement(&manifest))
-            ),
-            Err(error) => format!("{} {error}", self.t().plugin_manifest_error),
+        if let Some(expected) = expected_id
+            && manifest.id != expected
+        {
+            self.notice = Some(format!(
+                "{}{}",
+                p.manifest_error,
+                match self.locale {
+                    Locale::En => "the update must keep the plugin id",
+                    Locale::Ru => "обновление должно сохранять id плагина",
+                }
+            ));
+            self.plugin_preview = None;
+            cx.notify();
+            return;
+        }
+        if let Err(error) = plugin_store::verify_entry(&manifest, &path) {
+            self.notice = Some(format!("{}{error}", p.manifest_error));
+            self.plugin_preview = None;
+            cx.notify();
+            return;
+        }
+        self.plugin_denied.clear();
+        self.plugin_preview = Some(PluginPreview {
+            manifest,
+            source: path,
         });
+        self.notice = None;
         cx.notify();
     }
 
-    fn apply_plugin(&mut self, cx: &mut Context<Self>) {
-        if self.running.is_some() || self.plugin_pending {
-            self.notice = Some(self.t().stop_first.to_string());
-            cx.notify();
-            return;
-        }
-        let Some(manifest_path) = pick_plugin_manifest(self.t().apply_plugin) else {
+    fn confirm_plugin_install(&mut self, cx: &mut Context<Self>) {
+        let p = i18n::plugin_strings(self.locale);
+        let Some(preview) = self.plugin_preview.take() else {
             return;
         };
-        let manifest_path = absolute_path(&manifest_path);
-        let size = std::fs::metadata(&manifest_path)
-            .map(|data| data.len())
-            .unwrap_or(0);
-        if size > compat::MAX_MANIFEST_BYTES as u64 {
-            self.notice = Some(format!(
-                "{} {}",
-                self.t().plugin_manifest_error,
-                compat::ManifestError::TooLarge(size as usize)
-            ));
-            cx.notify();
-            return;
-        }
-        let text = match std::fs::read_to_string(&manifest_path) {
-            Ok(text) => text,
-            Err(error) => {
-                self.notice = Some(format!("{}: {error}", self.t().plugin_run_failed));
-                cx.notify();
-                return;
-            }
-        };
-        let manifest = match compat::parse_manifest(&text) {
-            Ok(manifest) => manifest,
-            Err(error) => {
-                self.notice = Some(format!("{} {error}", self.t().plugin_manifest_error));
-                cx.notify();
-                return;
-            }
-        };
-        if manifest.sandbox != compat::Sandbox::Worker
-            || !manifest.caps.iter().any(|cap| cap == "pipeline")
-        {
-            self.notice = Some(format!(
-                "{} {}",
-                self.t().plugin_needs,
-                i18n::host_text(self.locale, compat::host_requirement(&manifest))
-            ));
-            cx.notify();
-            return;
-        }
-        let Some(host) = plugin_host_path() else {
-            self.notice = Some(self.t().plugin_host_missing.to_string());
-            cx.notify();
-            return;
-        };
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or_default();
-        let temp =
-            std::env::temp_dir().join(format!("mangascale-plugin-{}-{stamp}", std::process::id()));
-        if let Err(error) = std::fs::create_dir_all(&temp) {
-            self.notice = Some(format!("{} {error}", self.t().plugin_run_failed));
-            cx.notify();
-            return;
-        }
-        let config_path = temp.join("config-in.json");
-        let output_path = temp.join("config-out.json");
-        if let Err(error) = std::fs::write(&config_path, parity::config_json(&self.nodes)) {
-            let _ = std::fs::remove_dir_all(&temp);
-            self.notice = Some(format!("{} {error}", self.t().plugin_run_failed));
-            cx.notify();
-            return;
-        }
-        let plugin_dir = manifest_path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_default();
-        let host_dir = host.parent().map(Path::to_path_buf).unwrap_or_default();
-        if [&plugin_dir, &host_dir, &temp]
+        let granted: Vec<String> = preview
+            .manifest
+            .caps
             .iter()
-            .any(|path| path.to_string_lossy().chars().any(|c| c == ',' || c == '*'))
-        {
-            let _ = std::fs::remove_dir_all(&temp);
-            self.notice = Some(format!(
-                "{} path contains ',' or '*'",
-                self.t().plugin_run_failed
-            ));
-            cx.notify();
-            return;
+            .filter(|cap| !self.plugin_denied.iter().any(|denied| denied == *cap))
+            .cloned()
+            .collect();
+        match plugin_store::install(preview.manifest.clone(), &preview.source, granted) {
+            Ok(plugin) => {
+                let name = plugin.manifest.name.clone();
+                let page = plugin.manifest.sandbox == compat::Sandbox::Page;
+                self.plugin_store.upsert(plugin);
+                self.persist_plugins();
+                self.notice = Some(format!("{}{name}", p.installed));
+                if page {
+                    self.push_log(format!("plugin needs browser host: {name}"));
+                }
+            }
+            Err(error) => {
+                self.notice = Some(format!("{}{error}", p.manifest_error));
+            }
         }
-        let node = std::env::var("MANGASCALE_NODE").unwrap_or_else(|_| "node".to_string());
-        let name = manifest.name.clone();
-        let args = vec![
-            "--experimental-permission".to_string(),
-            "--allow-worker".to_string(),
-            format!("--allow-fs-read={}", plugin_dir.display()),
-            format!("--allow-fs-read={}", host_dir.display()),
-            format!("--allow-fs-read={}", temp.display()),
-            format!("--allow-fs-write={}", temp.display()),
-            host.to_string_lossy().into_owned(),
-            manifest_path.to_string_lossy().into_owned(),
-            config_path.to_string_lossy().into_owned(),
-            output_path.to_string_lossy().into_owned(),
-        ];
-        self.plugin_pending = true;
-        self.notice = None;
-        self.push_log(format!("plugin: {name}"));
+        self.plugin_denied.clear();
         cx.notify();
-        let task = cx.background_spawn(async move {
-            let output = std::process::Command::new(node).args(&args).output();
-            let result = match output {
-                Ok(output) if output.status.success() => {
-                    let size = std::fs::metadata(&output_path)
-                        .map(|data| data.len())
-                        .unwrap_or(0);
-                    if size > MAX_PRESET_BYTES {
-                        Err(format!(
-                            "plugin config is {size} bytes; the limit is {MAX_PRESET_BYTES}"
-                        ))
-                    } else {
-                        std::fs::read_to_string(&output_path).map_err(|error| error.to_string())
-                    }
-                }
-                Ok(output) => {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    let lines: Vec<&str> = stderr
-                        .lines()
-                        .filter(|line| {
-                            !line.contains("SecurityWarning")
-                                && !line.starts_with("(Use ")
-                                && !line.starts_with("(node:")
-                        })
-                        .collect();
-                    Err(lines
-                        .iter()
-                        .find_map(|line| line.strip_prefix("plugin host: "))
-                        .or_else(|| lines.first().copied())
-                        .unwrap_or("plugin host failed")
-                        .to_string())
-                }
-                Err(error) => Err(error.to_string()),
-            };
-            let _ = std::fs::remove_dir_all(&temp);
-            result
-        });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            this.update(cx, |workspace, cx| {
-                workspace.plugin_pending = false;
-                match result {
-                    Ok(text) => match parity::nodes_from_json(&text) {
-                        Ok(nodes) => {
-                            workspace.nodes = nodes;
-                            workspace.next_id = workspace
-                                .nodes
-                                .iter()
-                                .map(|node| node.id)
-                                .max()
-                                .unwrap_or(0)
-                                + 1;
-                            workspace.selected = None;
-                            workspace.adopt_imported_paths();
-                            workspace.notice =
-                                Some(format!("{} {name}", workspace.t().plugin_applied));
-                            workspace.push_log(format!("plugin ok: {name}"));
-                        }
-                        Err(error) => {
-                            workspace.notice =
-                                Some(format!("{} {error}", workspace.t().plugin_run_failed));
-                        }
-                    },
-                    Err(detail) => {
-                        workspace.notice =
-                            Some(format!("{} {detail}", workspace.t().plugin_run_failed));
-                        workspace.push_log(format!("plugin error: {detail}"));
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+    }
+
+    fn persist_plugins(&mut self) {
+        let p = i18n::plugin_strings(self.locale);
+        if let Err(error) = plugin_store::save_to(&plugin_store::path(), &self.plugin_store) {
+            self.notice = Some(format!("{}{error}", p.manifest_error));
+        }
+    }
+
+    fn toggle_plugin(&mut self, id: &str, enabled: bool, cx: &mut Context<Self>) {
+        if let Some(plugin) = self
+            .plugin_store
+            .installed
+            .iter_mut()
+            .find(|plugin| plugin.manifest.id == id)
+        {
+            plugin.enabled = enabled;
+        }
+        self.persist_plugins();
+        cx.notify();
+    }
+
+    fn remove_plugin(&mut self, id: &str, cx: &mut Context<Self>) {
+        let p = i18n::plugin_strings(self.locale);
+        let Some(plugin) = self.plugin_store.remove(id) else {
+            return;
+        };
+        let name = plugin.manifest.name.clone();
+        if let Some(dir) = plugin.cached_manifest.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        self.persist_plugins();
+        self.notice = Some(format!("{}{name}", p.removed));
+        cx.notify();
     }
 
     fn settings_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -6242,20 +7293,16 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(theme::TEXT))
-                    .child(t.language),
-            )
+            .child(self.field_label(t.language))
             .child(
                 div()
                     .id("language-select")
-                    .h(px(30.))
+                    .h(px(32.))
                     .w_full()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .py(px(5.))
                     .px(px(10.))
                     .rounded(px(8.))
                     .border_1()
@@ -6358,6 +7405,35 @@ impl Workspace {
         cx.notify();
     }
 
+    fn install_model(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Some(source) = super::pick_model_file(self.t().install_model) else {
+            return;
+        };
+        let target = self.models_dir.join(format!("{name}.onnx"));
+        let result = (|| -> Result<(), String> {
+            std::fs::create_dir_all(&self.models_dir).map_err(|error| error.to_string())?;
+            let temp = crate::fsutil::temp_path(&target);
+            std::fs::copy(&source, &temp)
+                .map_err(|error| error.to_string())
+                .and_then(|_| {
+                    crate::fsutil::replace_file(&temp, &target).map_err(|error| error.to_string())
+                })
+                .inspect_err(|_| {
+                    let _ = std::fs::remove_file(&temp);
+                })
+        })();
+        match result {
+            Ok(()) => {
+                self.models = inference::scan_models(&self.models_dir);
+                self.notice = Some(format!("{} {}", self.t().model_available, target.display()));
+            }
+            Err(error) => {
+                self.notice = Some(format!("{}: {error}", self.t().model_missing));
+            }
+        }
+        cx.notify();
+    }
+
     fn reveal_models(&mut self, cx: &mut Context<Self>) {
         if self.models_dir.exists() {
             #[cfg(windows)]
@@ -6420,6 +7496,10 @@ impl Render for Workspace {
                 this.panel = PanelTab::Settings;
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &ShowPlugins, _, cx| {
+                this.panel = PanelTab::Plugins;
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &ToggleSelected, _, cx| this.toggle_selected(cx)))
             .on_action(cx.listener(|this, _: &ToggleAll, _, cx| this.toggle_all(cx)))
             .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| this.select_step(-1, cx)))
@@ -6450,6 +7530,8 @@ impl Render for Workspace {
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseUpEvent, window, cx| {
                     this.preview_drag = None;
+                    this.dragging = None;
+                    this.drag_target = None;
                     this.end_resize(event, window, cx)
                 }),
             )
@@ -6888,14 +7970,12 @@ fn preset_labels(preset: StockPreset, locale: Locale) -> (&'static str, &'static
     }
 }
 
-fn cycle(current: &str, values: &[&str]) -> &'static str {
+fn cycle(current: &str, values: &[&'static str]) -> &'static str {
     let index = values
         .iter()
         .position(|value| *value == current)
         .unwrap_or(0);
-    let next = values[(index + 1) % values.len()];
-    // Values are compile-time literals from the callers.
-    unsafe { std::mem::transmute::<&str, &'static str>(next) }
+    values[(index + 1) % values.len()]
 }
 
 fn cycle_filter(filter: parity::ResizeFilter) -> parity::ResizeFilter {
@@ -7326,62 +8406,6 @@ fn render_image(image: &image::RgbImage) -> Arc<gpui::RenderImage> {
     Arc::new(gpui::RenderImage::new(vec![ImageFrame::new(buffer)]))
 }
 
-fn _keep_imports(_: Issue, _: &Path) {}
-
-#[cfg(test)]
-mod archive_tests {
-    use super::*;
-    use std::io::Write;
-    use zip::write::SimpleFileOptions;
-
-    fn temp_root(label: &str) -> PathBuf {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or_default();
-        std::env::temp_dir().join(format!("mangascale-{label}-{}-{stamp}", std::process::id()))
-    }
-
-    #[test]
-    fn unzips_images_below_the_reader_folder() {
-        let root = temp_root("unzip");
-        let source = root.join("raw");
-        std::fs::create_dir_all(&source).unwrap();
-        let archive = archive_path(&source);
-        let file = std::fs::File::create(&archive).unwrap();
-        let mut writer = zip::ZipWriter::new(file);
-        writer
-            .start_file("nested/page.png", SimpleFileOptions::default())
-            .unwrap();
-        writer.write_all(b"not a real png").unwrap();
-        writer.finish().unwrap();
-        assert_eq!(unarchive_zip(&source).unwrap(), 1);
-        assert_eq!(
-            std::fs::read(source.join("nested/page.png")).unwrap(),
-            b"not a real png"
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn rejects_a_parent_relative_archive_entry() {
-        let root = temp_root("zip-slip");
-        let source = root.join("raw");
-        std::fs::create_dir_all(&source).unwrap();
-        let archive = archive_path(&source);
-        let file = std::fs::File::create(&archive).unwrap();
-        let mut writer = zip::ZipWriter::new(file);
-        writer
-            .start_file("../escape.png", SimpleFileOptions::default())
-            .unwrap();
-        writer.write_all(b"escape").unwrap();
-        writer.finish().unwrap();
-        assert!(unarchive_zip(&source).is_err());
-        assert!(!root.join("escape.png").exists());
-        let _ = std::fs::remove_dir_all(&root);
-    }
-}
-
 /// Painted token colours from the reference JSON view.
 const JSON_PROPERTY: u32 = 0xa3be8c;
 const JSON_STRING: u32 = 0xbf616a;
@@ -7508,4 +8532,186 @@ fn highlighted_code(text: &str) -> AnyElement {
     StyledText::new(text.to_string())
         .with_default_highlights(&style, highlights)
         .into_any_element()
+}
+
+fn fact_row(label: &'static str, value: String) -> AnyElement {
+    div()
+        .flex()
+        .items_start()
+        .gap(px(12.))
+        .text_size(px(13.))
+        .line_height(px(17.55))
+        .child(
+            div()
+                .w(px(82.))
+                .flex_shrink_0()
+                .text_color(rgb(theme::MUTED))
+                .child(label),
+        )
+        .child(div().flex_1().min_w(px(0.)).child(value))
+        .into_any_element()
+}
+
+fn plugin_sandbox_label(locale: Locale, sandbox: compat::Sandbox) -> String {
+    let p = i18n::plugin_strings(locale);
+    match sandbox {
+        compat::Sandbox::Worker => p.in_worker.to_string(),
+        compat::Sandbox::Page => p.in_page.to_string(),
+    }
+}
+
+fn run_plugin_chain(
+    mut config: String,
+    plugins: Vec<InstalledPlugin>,
+) -> Result<(String, Vec<String>), String> {
+    let mut names = Vec::new();
+    for plugin in plugins {
+        config = run_worker_plugin(
+            &plugin.cached_manifest,
+            &plugin.manifest,
+            &plugin.manifest.id,
+            &config,
+        )?;
+        names.push(plugin.manifest.name);
+    }
+    Ok((config, names))
+}
+
+fn run_worker_plugin(
+    manifest_path: &Path,
+    manifest: &compat::PluginManifest,
+    id: &str,
+    config: &str,
+) -> Result<String, String> {
+    if manifest.sandbox != compat::Sandbox::Worker {
+        return Err(format!("{id}: a page plugin needs the browser host"));
+    }
+    let host = plugin_host_path().ok_or_else(|| "plugin host not found".to_string())?;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let temp =
+        std::env::temp_dir().join(format!("mangascale-plugin-{}-{stamp}", std::process::id()));
+    std::fs::create_dir_all(&temp).map_err(|error| error.to_string())?;
+    let config_path = temp.join("config-in.json");
+    let output_path = temp.join("config-out.json");
+    if let Err(error) = std::fs::write(&config_path, config) {
+        let _ = std::fs::remove_dir_all(&temp);
+        return Err(error.to_string());
+    }
+    let plugin_dir = manifest_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    let host_dir = host.parent().map(Path::to_path_buf).unwrap_or_default();
+    if [&plugin_dir, &host_dir, &temp]
+        .iter()
+        .any(|path| path.to_string_lossy().chars().any(|c| c == ',' || c == '*'))
+    {
+        let _ = std::fs::remove_dir_all(&temp);
+        return Err("a plugin path contains ',' or '*'".to_string());
+    }
+    let node = std::env::var("MANGASCALE_NODE").unwrap_or_else(|_| "node".to_string());
+    let args = vec![
+        "--experimental-permission".to_string(),
+        "--allow-worker".to_string(),
+        format!("--allow-fs-read={}", plugin_dir.display()),
+        format!("--allow-fs-read={}", host_dir.display()),
+        format!("--allow-fs-read={}", temp.display()),
+        format!("--allow-fs-write={}", temp.display()),
+        host.to_string_lossy().into_owned(),
+        manifest_path.to_string_lossy().into_owned(),
+        config_path.to_string_lossy().into_owned(),
+        output_path.to_string_lossy().into_owned(),
+    ];
+    let output = std::process::Command::new(node).args(&args).output();
+    let result = match output {
+        Ok(output) if output.status.success() => {
+            let size = std::fs::metadata(&output_path)
+                .map(|data| data.len())
+                .unwrap_or(0);
+            if size > MAX_PRESET_BYTES {
+                Err(format!(
+                    "plugin config is {size} bytes; the limit is {MAX_PRESET_BYTES}"
+                ))
+            } else {
+                std::fs::read_to_string(&output_path).map_err(|error| error.to_string())
+            }
+        }
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let lines: Vec<&str> = stderr
+                .lines()
+                .filter(|line| {
+                    !line.contains("SecurityWarning")
+                        && !line.starts_with("(Use ")
+                        && !line.starts_with("(node:")
+                })
+                .collect();
+            Err(lines
+                .iter()
+                .find_map(|line| line.strip_prefix("plugin host: "))
+                .or_else(|| lines.first().copied())
+                .unwrap_or("plugin host failed")
+                .to_string())
+        }
+        Err(error) => Err(error.to_string()),
+    };
+    let _ = std::fs::remove_dir_all(&temp);
+    result
+}
+
+#[cfg(test)]
+mod archive_tests {
+    use super::*;
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    fn temp_root(label: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default();
+        std::env::temp_dir().join(format!("mangascale-{label}-{}-{stamp}", std::process::id()))
+    }
+
+    #[test]
+    fn unzips_images_below_the_reader_folder() {
+        let root = temp_root("unzip");
+        let source = root.join("raw");
+        std::fs::create_dir_all(&source).unwrap();
+        let archive = archive_path(&source);
+        let file = std::fs::File::create(&archive).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        writer
+            .start_file("nested/page.png", SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"not a real png").unwrap();
+        writer.finish().unwrap();
+        assert_eq!(unarchive_zip(&source).unwrap(), 1);
+        assert_eq!(
+            std::fs::read(source.join("nested/page.png")).unwrap(),
+            b"not a real png"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_a_parent_relative_archive_entry() {
+        let root = temp_root("zip-slip");
+        let source = root.join("raw");
+        std::fs::create_dir_all(&source).unwrap();
+        let archive = archive_path(&source);
+        let file = std::fs::File::create(&archive).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        writer
+            .start_file("../escape.png", SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"escape").unwrap();
+        writer.finish().unwrap();
+        assert!(unarchive_zip(&source).is_err());
+        assert!(!root.join("escape.png").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

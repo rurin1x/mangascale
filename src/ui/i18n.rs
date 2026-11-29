@@ -132,6 +132,7 @@ pub struct Strings {
     pub menu_delete: &'static str,
     pub swap_pick: &'static str,
     pub search_node: &'static str,
+    pub no_matches: &'static str,
     pub copied: &'static str,
     pub select_node: &'static str,
     pub source_file: &'static str,
@@ -147,6 +148,7 @@ pub struct Strings {
     pub model_available: &'static str,
     pub model_missing: &'static str,
     pub open_models_folder: &'static str,
+    pub install_model: &'static str,
     pub choose_model: &'static str,
     pub browse: &'static str,
     pub models_found: &'static str,
@@ -293,6 +295,8 @@ pub struct Strings {
     pub node_hyst: &'static str,
     pub node_noise: &'static str,
     pub node_writer: &'static str,
+    pub field_path: &'static str,
+    pub field_model_path: &'static str,
     pub field_mode: &'static str,
     pub field_channel: &'static str,
     pub field_dtype: &'static str,
@@ -415,6 +419,7 @@ pub const EN: Strings = Strings {
     menu_delete: "Delete",
     swap_pick: "Replace with…",
     search_node: "Search node…",
+    no_matches: "Nothing found",
     copied: "Copied",
     select_node: "Select a node to edit it.",
     source_file: "Image file",
@@ -430,6 +435,7 @@ pub const EN: Strings = Strings {
     model_available: "available",
     model_missing: "missing",
     open_models_folder: "Open models folder",
+    install_model: "Install…",
     choose_model: "Choose model…",
     browse: "Browse",
     models_found: "Models",
@@ -528,7 +534,7 @@ pub const EN: Strings = Strings {
     manifest_api: "unsupported plugin API generation:",
     manifest_sandbox: "unknown sandbox:",
     manifest_too_large: "manifest is too large, bytes:",
-    language: "Language",
+    language: "Interface language",
     language_system: "System",
     language_english: "English",
     language_russian: "Русский",
@@ -576,55 +582,57 @@ pub const EN: Strings = Strings {
     node_hyst: "Hysteresis normalization",
     node_noise: "Noise",
     node_writer: "Folder writer",
+    field_path: "Path to folder",
+    field_model_path: "Model path",
     field_mode: "Mode",
     field_channel: "Channel",
     field_dtype: "Precision",
-    field_tiler: "Tiling",
-    field_exact_tile: "Exact tile size",
+    field_tiler: "Tiling method",
+    field_exact_tile: "Tiler size",
     field_target_scale: "Target scale",
-    field_own_model: "Local model file",
-    field_allow_cpu: "Allow CPU upscaling",
+    field_own_model: "Own model",
+    field_allow_cpu: "Allow CPU upscale",
     field_low_input: "Low input",
     field_high_input: "High input",
     field_gamma: "Gamma",
     field_low_output: "Low output",
     field_high_output: "High output",
-    field_diapason_white: "White diapason",
-    field_diapason_black: "Black diapason",
+    field_diapason_white: "White point",
+    field_diapason_black: "Black point",
     field_canny: "Canny",
     field_canny_type: "Canny type",
     field_dot_size: "Dot size",
-    field_angle: "Angle",
+    field_angle: "Rotation",
     field_dot_type: "Dot type",
     field_ssaa_scale: "SSAA scale",
     field_ssaa_filter: "SSAA filter",
     field_disable_auto_dot: "Disable auto dot",
-    field_resize_type: "Resize by",
-    field_width: "Width",
-    field_height: "Height",
+    field_resize_type: "Resize type",
+    field_width: "Width (px)",
+    field_height: "Height (px)",
     field_filter: "Filter",
-    field_spread: "Spread wide images",
+    field_spread: "Spreads",
     field_spread_size: "Spread width",
     field_cvt_type: "Conversion",
-    field_blur_n: "Blur size",
+    field_blur_n: "Smoothing passes",
     field_window_radius: "Window radius",
-    field_min_prominence: "Min prominence",
-    field_min_distance: "Min distance",
-    field_percentage: "Percentage",
-    field_noise_a: "Beta a",
-    field_noise_b: "Beta b",
-    field_noise_alpha: "Alpha",
+    field_min_prominence: "Min peak prominence",
+    field_min_distance: "Min peak distance",
+    field_percentage: "Neutrality tolerance",
+    field_noise_a: "Alpha shape (a)",
+    field_noise_b: "Beta shape (b)",
+    field_noise_alpha: "Noise strength",
     field_noise_mode: "Noise mode",
-    field_th_min: "Threshold min",
-    field_th_max: "Threshold max",
+    field_th_min: "Black point",
+    field_th_max: "White point",
     field_seed: "Seed",
     field_format: "Format",
-    field_clean_before: "Clean output before run",
-    field_psd: "PSD composition",
-    field_psd_source: "PSD source folder",
+    field_clean_before: "Clean folder before run",
+    field_psd: "PSD",
+    field_psd_source: "Backgrounds folder",
     field_psd_delete: "Delete originals after PSD",
-    field_unarchive: "Extract archives",
-    field_recursive: "Include subfolders",
+    field_unarchive: "Unarchive",
+    field_recursive: "Recursive",
     stock_presets: "Stock presets",
     preset_name_placeholder: "Preset name",
     preset_save: "Save",
@@ -698,6 +706,7 @@ pub const RU: Strings = Strings {
     menu_delete: "Удалить",
     swap_pick: "Заменить на…",
     search_node: "Поиск ноды…",
+    no_matches: "Ничего не найдено",
     copied: "Скопировано",
     select_node: "Выберите ноду, чтобы её настроить.",
     source_file: "Файл изображения",
@@ -713,6 +722,7 @@ pub const RU: Strings = Strings {
     model_available: "есть",
     model_missing: "нет",
     open_models_folder: "Открыть папку моделей",
+    install_model: "Установить…",
     choose_model: "Выбрать модель…",
     browse: "Обзор",
     models_found: "Модели",
@@ -811,7 +821,7 @@ pub const RU: Strings = Strings {
     manifest_api: "неподдерживаемое поколение API плагинов:",
     manifest_sandbox: "неизвестная песочница:",
     manifest_too_large: "манифест слишком велик, байт:",
-    language: "Язык",
+    language: "Язык интерфейса",
     language_system: "Система",
     language_english: "English",
     language_russian: "Русский",
@@ -859,55 +869,57 @@ pub const RU: Strings = Strings {
     node_hyst: "Гистерезисная нормализация",
     node_noise: "Шум",
     node_writer: "Запись папки",
+    field_path: "Путь к папке",
+    field_model_path: "Путь к модели",
     field_mode: "Режим",
     field_channel: "Канал",
     field_dtype: "Точность",
-    field_tiler: "Тайлинг",
-    field_exact_tile: "Точный размер тайла",
+    field_tiler: "Метод тайлинга",
+    field_exact_tile: "Размер плитки",
     field_target_scale: "Целевой масштаб",
-    field_own_model: "Свой файл модели",
-    field_allow_cpu: "Разрешить CPU",
-    field_low_input: "Нижний вход",
-    field_high_input: "Верхний вход",
+    field_own_model: "Своя модель",
+    field_allow_cpu: "Разрешить апскейл на CPU",
+    field_low_input: "Нижний порог входа",
+    field_high_input: "Верхний порог входа",
     field_gamma: "Гамма",
-    field_low_output: "Нижний выход",
-    field_high_output: "Верхний выход",
-    field_diapason_white: "Белый диапазон",
-    field_diapason_black: "Черный диапазон",
+    field_low_output: "Нижний порог выхода",
+    field_high_output: "Верхний порог выхода",
+    field_diapason_white: "Порог белого",
+    field_diapason_black: "Порог чёрного",
     field_canny: "Canny",
     field_canny_type: "Тип Canny",
     field_dot_size: "Размер точки",
-    field_angle: "Угол",
+    field_angle: "Поворот",
     field_dot_type: "Тип точки",
     field_ssaa_scale: "Масштаб SSAA",
     field_ssaa_filter: "Фильтр SSAA",
     field_disable_auto_dot: "Отключить авто-точку",
-    field_resize_type: "Масштабировать по",
-    field_width: "Ширина",
-    field_height: "Высота",
+    field_resize_type: "Тип изменения",
+    field_width: "Ширина (px)",
+    field_height: "Высота (px)",
     field_filter: "Фильтр",
-    field_spread: "Раздвигать широкие",
-    field_spread_size: "Ширина раздвижения",
+    field_spread: "Развороты",
+    field_spread_size: "Ширина разворота",
     field_cvt_type: "Преобразование",
-    field_blur_n: "Размер размытия",
+    field_blur_n: "Проходов сглаживания",
     field_window_radius: "Радиус окна",
-    field_min_prominence: "Мин. значимость",
-    field_min_distance: "Мин. расстояние",
-    field_percentage: "Процент",
-    field_noise_a: "Бета a",
-    field_noise_b: "Бета b",
-    field_noise_alpha: "Альфа",
+    field_min_prominence: "Мин. высота пика",
+    field_min_distance: "Мин. дистанция пиков",
+    field_percentage: "Допуск нейтральности",
+    field_noise_a: "Альфа-форма (a)",
+    field_noise_b: "Бета-форма (b)",
+    field_noise_alpha: "Сила шума",
     field_noise_mode: "Режим шума",
-    field_th_min: "Порог мин.",
-    field_th_max: "Порог макс.",
+    field_th_min: "Порог чёрного",
+    field_th_max: "Порог белого",
     field_seed: "Сид",
     field_format: "Формат",
-    field_clean_before: "Очищать выход перед запуском",
-    field_psd: "Композиция PSD",
-    field_psd_source: "Папка исходников PSD",
+    field_clean_before: "Очищать папку перед запуском",
+    field_psd: "PSD",
+    field_psd_source: "Папка фонов",
     field_psd_delete: "Удалять оригиналы после PSD",
-    field_unarchive: "Распаковывать архивы",
-    field_recursive: "Включать подпапки",
+    field_unarchive: "Распаковка архивов",
+    field_recursive: "Рекурсивно",
     stock_presets: "Готовые пресеты",
     preset_name_placeholder: "Название пресета",
     preset_save: "Сохранить",
@@ -1147,56 +1159,6 @@ pub fn manifest_error_text(locale: Locale, error: &ManifestError) -> String {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn matches_primary_language_tags() {
-        assert_eq!(Locale::from_tag("ru-RU"), Some(Locale::Ru));
-        assert_eq!(Locale::from_tag("EN_us"), Some(Locale::En));
-        assert_eq!(Locale::from_tag("de-DE"), None);
-        assert_eq!(Locale::from_tag(""), None);
-    }
-
-    #[test]
-    fn system_choice_uses_first_supported_language() {
-        let languages = vec![
-            "de-DE".to_string(),
-            "ru-RU".to_string(),
-            "en-US".to_string(),
-        ];
-        assert_eq!(resolve(LanguageChoice::System, &languages), Locale::Ru);
-        assert_eq!(resolve(LanguageChoice::System, &[]), Locale::En);
-        assert_eq!(resolve(LanguageChoice::English, &languages), Locale::En);
-        assert_eq!(
-            resolve(LanguageChoice::Russian, &["en-US".to_string()]),
-            Locale::Ru
-        );
-    }
-
-    #[test]
-    fn russian_counts_use_the_right_plural_form() {
-        assert_eq!(count_files(Locale::Ru, 1), "1 файл");
-        assert_eq!(count_files(Locale::Ru, 2), "2 файла");
-        assert_eq!(count_files(Locale::Ru, 4), "4 файла");
-        assert_eq!(count_files(Locale::Ru, 5), "5 файлов");
-        assert_eq!(count_files(Locale::Ru, 11), "11 файлов");
-        assert_eq!(count_files(Locale::Ru, 21), "21 файл");
-        assert_eq!(count_errors(Locale::Ru, 1), "1 ошибка");
-        assert_eq!(count_errors(Locale::Ru, 3), "3 ошибки");
-        assert_eq!(count_files(Locale::En, 1), "1 file");
-        assert_eq!(count_files(Locale::En, 2), "2 files");
-    }
-
-    #[test]
-    fn both_tables_have_the_same_shape() {
-        // A Russian switch must not leave an English sentence behind.
-        assert_eq!(RU.app_title, EN.app_title);
-        assert!(!RU.run.is_empty() && !EN.run.is_empty());
-    }
-}
-
 /// Findings about the node stack. Kept apart from the chrome table because
 /// they are assembled with field names and bounds at the call site.
 pub struct DiagnosticStrings {
@@ -1283,4 +1245,193 @@ pub fn diag_between(locale: Locale, field: &str, min: &str, max: &str) -> String
         field,
         &strings.between.replace("{min}", min).replace("{max}", max),
     )
+}
+
+pub struct PluginStrings {
+    pub install_title: &'static str,
+    pub choose_manifest: &'static str,
+    pub check: &'static str,
+    pub consent_title: &'static str,
+    pub consent_update: &'static str,
+    pub source: &'static str,
+    pub version: &'static str,
+    pub hash: &'static str,
+    pub grants: &'static str,
+    pub runs_in: &'static str,
+    pub in_page: &'static str,
+    pub in_worker: &'static str,
+    pub warning: &'static str,
+    pub install: &'static str,
+    pub update: &'static str,
+    pub cancel: &'static str,
+    pub list_title: &'static str,
+    pub list_empty: &'static str,
+    pub enable: &'static str,
+    pub update_link: &'static str,
+    pub remove: &'static str,
+    pub log: &'static str,
+    pub state_off: &'static str,
+    pub state_active: &'static str,
+    pub needs_host: &'static str,
+    pub manifest_error: &'static str,
+    pub installed: &'static str,
+    pub removed: &'static str,
+    pub applied: &'static str,
+    pub run_failed: &'static str,
+    pub catalog_title: &'static str,
+    pub catalog_unavailable: &'static str,
+    pub cached_missing: &'static str,
+}
+
+const PLUGIN_EN: PluginStrings = PluginStrings {
+    install_title: "Install from a file",
+    choose_manifest: "Choose manifest…",
+    check: "Check",
+    consent_title: "This plugin asks for access",
+    consent_update: "Plugin update",
+    source: "Source",
+    version: "Version",
+    hash: "Code hash",
+    grants: "What it will be able to do",
+    runs_in: "Runs",
+    in_page: "in the editor's page — with the page's full access",
+    in_worker: "in an isolated worker — sees only the config of a run, not the editor, storage or interface",
+    warning: "Install only plugins you trust. A worker plugin can rewrite the config of every run; a page plugin needs the optional browser host.",
+    install: "Install",
+    update: "Update",
+    cancel: "Cancel",
+    list_title: "Installed",
+    list_empty: "No plugins",
+    enable: "Enable",
+    update_link: "Update",
+    remove: "Remove",
+    log: "Log",
+    state_off: "off",
+    state_active: "active",
+    needs_host: "needs the browser host",
+    manifest_error: "Invalid manifest: ",
+    installed: "Plugin installed: ",
+    removed: "Plugin removed: ",
+    applied: "Plugin applied: ",
+    run_failed: "Plugin host failed: ",
+    catalog_title: "Verified plugins",
+    catalog_unavailable: "No plugin catalogue is configured in this build.",
+    cached_missing: "The cached plugin bundle is missing; install it again.",
+};
+
+const PLUGIN_RU: PluginStrings = PluginStrings {
+    install_title: "Установить из файла",
+    choose_manifest: "Выбрать манифест…",
+    check: "Проверить",
+    consent_title: "Плагин просит доступ",
+    consent_update: "Обновление плагина",
+    source: "Источник",
+    version: "Версия",
+    hash: "Хеш кода",
+    grants: "Что он сможет",
+    runs_in: "Где работает",
+    in_page: "в странице редактора — с полным доступом страницы",
+    in_worker: "в изолированном воркере — видит только конфиг запуска, не видит редактор, хранилище и интерфейс",
+    warning: "Ставьте только те плагины, которым доверяете. Worker-плагин может переписать конфиг любого запуска; page-плагину нужен дополнительный браузерный хост.",
+    install: "Установить",
+    update: "Обновить",
+    cancel: "Отмена",
+    list_title: "Установленные",
+    list_empty: "Плагинов нет",
+    enable: "Включить",
+    update_link: "Обновить",
+    remove: "Удалить",
+    log: "Журнал",
+    state_off: "выключен",
+    state_active: "работает",
+    needs_host: "нужен браузерный хост",
+    manifest_error: "Некорректный манифест: ",
+    installed: "Плагин установлен: ",
+    removed: "Плагин удалён: ",
+    applied: "Плагин применён: ",
+    run_failed: "Сбой хоста плагинов: ",
+    catalog_title: "Проверенные плагины",
+    catalog_unavailable: "В этой сборке каталог плагинов не настроен.",
+    cached_missing: "Кэш плагина пропал; установите его заново.",
+};
+
+pub fn plugin_strings(locale: Locale) -> &'static PluginStrings {
+    match locale {
+        Locale::En => &PLUGIN_EN,
+        Locale::Ru => &PLUGIN_RU,
+    }
+}
+
+pub fn plugin_capability(locale: Locale, capability: &str) -> &'static str {
+    match (locale, capability) {
+        (Locale::En, "nodes") => "Add and change node types",
+        (Locale::En, "ui") => "Change the interface: tabs, panels, components, styles",
+        (Locale::En, "pipeline") => "Hook config import, validation, export and run",
+        (Locale::En, "store") => "Read and change the node stack",
+        (Locale::En, "ws") => "Its own runner requests and frame hooks",
+        (Locale::En, "i18n") => "Add its own texts",
+        (Locale::En, "storage") => "Keep data outside the config",
+        (Locale::En, "run") => "Run configs",
+        (Locale::En, "config") => "Read and build configs",
+        (Locale::Ru, "nodes") => "Добавлять и менять типы нод",
+        (Locale::Ru, "ui") => "Менять интерфейс: вкладки, панели, компоненты, стили",
+        (Locale::Ru, "pipeline") => "Вмешиваться в импорт, проверку, экспорт и запуск конфига",
+        (Locale::Ru, "store") => "Читать и менять стек нод",
+        (Locale::Ru, "ws") => "Свои запросы к раннеру и перехват кадров",
+        (Locale::Ru, "i18n") => "Добавлять свои тексты",
+        (Locale::Ru, "storage") => "Хранить данные вне конфига",
+        (Locale::Ru, "run") => "Запускать конфиги",
+        (Locale::Ru, "config") => "Читать и собирать конфиги",
+        _ => "?",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_primary_language_tags() {
+        assert_eq!(Locale::from_tag("ru-RU"), Some(Locale::Ru));
+        assert_eq!(Locale::from_tag("EN_us"), Some(Locale::En));
+        assert_eq!(Locale::from_tag("de-DE"), None);
+        assert_eq!(Locale::from_tag(""), None);
+    }
+
+    #[test]
+    fn system_choice_uses_first_supported_language() {
+        let languages = vec![
+            "de-DE".to_string(),
+            "ru-RU".to_string(),
+            "en-US".to_string(),
+        ];
+        assert_eq!(resolve(LanguageChoice::System, &languages), Locale::Ru);
+        assert_eq!(resolve(LanguageChoice::System, &[]), Locale::En);
+        assert_eq!(resolve(LanguageChoice::English, &languages), Locale::En);
+        assert_eq!(
+            resolve(LanguageChoice::Russian, &["en-US".to_string()]),
+            Locale::Ru
+        );
+    }
+
+    #[test]
+    fn russian_counts_use_the_right_plural_form() {
+        assert_eq!(count_files(Locale::Ru, 1), "1 файл");
+        assert_eq!(count_files(Locale::Ru, 2), "2 файла");
+        assert_eq!(count_files(Locale::Ru, 4), "4 файла");
+        assert_eq!(count_files(Locale::Ru, 5), "5 файлов");
+        assert_eq!(count_files(Locale::Ru, 11), "11 файлов");
+        assert_eq!(count_files(Locale::Ru, 21), "21 файл");
+        assert_eq!(count_errors(Locale::Ru, 1), "1 ошибка");
+        assert_eq!(count_errors(Locale::Ru, 3), "3 ошибки");
+        assert_eq!(count_files(Locale::En, 1), "1 file");
+        assert_eq!(count_files(Locale::En, 2), "2 files");
+    }
+
+    #[test]
+    fn both_tables_have_the_same_shape() {
+        // A Russian switch must not leave an English sentence behind.
+        assert_eq!(RU.app_title, EN.app_title);
+        assert!(!RU.run.is_empty() && !EN.run.is_empty());
+    }
 }
