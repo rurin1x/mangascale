@@ -8,6 +8,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
@@ -85,7 +86,14 @@ pub fn download_file(
                 &mut progress,
             )?;
         } else if url.starts_with("http://") || url.starts_with("https://") {
-            let response = ureq::get(url)
+            let agent = ureq::Agent::config_builder()
+                .timeout_connect(Some(Duration::from_secs(30)))
+                .timeout_recv_response(Some(Duration::from_secs(60)))
+                .timeout_per_read(Some(Duration::from_secs(60)))
+                .build()
+                .new_agent();
+            let response = agent
+                .get(url)
                 .header("User-Agent", "MangaScale")
                 .call()
                 .map_err(|error| format!("download failed: {error}"))?;
@@ -434,6 +442,17 @@ fn extract_tar_xz(archive: &Path, destination: &Path) -> Result<(), String> {
 }
 
 /// Extract a ZIP without allowing entries to escape the destination.
+pub fn is_safe_archive_member(name: &str) -> bool {
+    let relative = Path::new(name);
+    !relative.is_absolute()
+        && !relative.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::ParentDir | std::path::Component::Prefix(_)
+            )
+        })
+}
+
 pub fn extract_zip(archive: &Path, destination: &Path) -> Result<(), String> {
     let file = File::open(archive).map_err(|error| error.to_string())?;
     let mut zip = zip::ZipArchive::new(file).map_err(|error| error.to_string())?;
@@ -441,14 +460,10 @@ pub fn extract_zip(archive: &Path, destination: &Path) -> Result<(), String> {
     for index in 0..zip.len() {
         let mut entry = zip.by_index(index).map_err(|error| error.to_string())?;
         let name = entry.name().map_err(|error| error.to_string())?.to_string();
-        let relative = Path::new(&name);
-        if relative.is_absolute()
-            || relative
-                .components()
-                .any(|component| matches!(component, std::path::Component::ParentDir))
-        {
+        if !is_safe_archive_member(&name) {
             return Err(format!("archive entry escapes the destination: {name}"));
         }
+        let relative = Path::new(&name);
         if name.is_empty() {
             continue;
         }

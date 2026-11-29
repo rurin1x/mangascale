@@ -7732,6 +7732,9 @@ impl Workspace {
         let estimate = lock
             .as_ref()
             .map(|lock| provision::estimated_bytes(lock, selected_kind));
+        let installed = lock
+            .as_ref()
+            .map(|lock| provision::estimated_installed_bytes(lock, selected_kind));
         let free = downloads::free_space_for(&runtimes::runtimes_dir());
         let profiles: Vec<(usize, String, bool, String, &'static str)> = setup
             .profiles
@@ -7761,6 +7764,7 @@ impl Workspace {
                 .clone();
             (progress, Arc::clone(&job.cancel))
         });
+        let job_active = job.is_some();
         let mut profile_rows = Vec::new();
         for (index, label, available, reason, reason_code) in profiles {
             let reason = self.setup_profile_reason(reason_code, &reason);
@@ -7819,7 +7823,7 @@ impl Workspace {
                             .child(t.setup_unavailable),
                     )
                 });
-            if available {
+            if available && !job_active {
                 row = row.cursor_pointer().on_click(cx.listener(
                     move |this, _: &ClickEvent, _, cx| this.select_setup_profile(index, cx),
                 ));
@@ -8029,7 +8033,7 @@ impl Workspace {
                             .justify_between()
                             .gap(px(12.))
                             .child(div().text_xs().text_color(rgb(theme::MUTED)).child(format!(
-                                    "{}: {} {} · {}: {} {} · {}: {}",
+                                    "{}: {} {} · {}: {} {} · {}: {} {} · {}: {}",
                                     t.setup_size,
                                     estimate
                                         .map(|bytes| (bytes / 1_000_000).to_string())
@@ -8039,17 +8043,26 @@ impl Workspace {
                                     free.map(|bytes| (bytes / 1_000_000).to_string())
                                         .unwrap_or_else(|| "—".to_string()),
                                     t.megabytes,
+                                    t.setup_installed,
+                                    installed
+                                        .map(|bytes| (bytes / 1_000_000).to_string())
+                                        .unwrap_or_else(|| "—".to_string()),
+                                    t.megabytes,
                                     t.setup_models_label,
                                     provision::stock_models().len()
                                 ))),
                     )
                     .child(action)
-                    .child(
-                        self.text_button(t.setup_continue, false, true, cx, |this, cx| {
+                    .child(self.text_button(
+                        t.setup_continue,
+                        false,
+                        !job_active,
+                        cx,
+                        |this, cx| {
                             this.setup = None;
                             cx.notify();
-                        }),
-                    ),
+                        },
+                    )),
             );
         if let Some(error) = error {
             body = body.child(

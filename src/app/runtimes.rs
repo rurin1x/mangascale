@@ -247,6 +247,8 @@ pub struct RuntimeManifest {
     pub dll: Option<PathBuf>,
     #[serde(default)]
     pub site_packages: Option<PathBuf>,
+    #[serde(default)]
+    pub device: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -280,6 +282,10 @@ impl InstalledRuntime {
             .site_packages
             .as_ref()
             .map(|path| self.root.join(path))
+    }
+
+    pub fn cpu_only(&self) -> bool {
+        self.manifest.device.as_deref() == Some("cpu") || self.manifest.id.contains("-cpu-")
     }
 }
 
@@ -361,6 +367,14 @@ pub fn reference_available() -> bool {
 }
 
 pub fn active_pytorch_runtime() -> Option<InstalledRuntime> {
+    if let Ok(text) = std::fs::read_to_string(runtimes_dir().join("active.json"))
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
+        && let Some(id) = value.get("id").and_then(serde_json::Value::as_str)
+        && let Some(runtime) = installed_runtime(id)
+        && runtime.manifest.backend == RuntimeBackend::Pytorch
+    {
+        return Some(runtime);
+    }
     runtime_candidates().into_iter().find_map(|root| {
         let runtime = read_manifest(&root)?;
         (runtime.manifest.backend == RuntimeBackend::Pytorch).then_some(runtime)
@@ -379,6 +393,17 @@ pub fn active_onnx_runtime() -> Option<InstalledRuntime> {
         let runtime = read_manifest(&root)?;
         (runtime.manifest.backend == RuntimeBackend::Onnx).then_some(runtime)
     })
+}
+
+/// An ONNX package may sit in `<exe>/runtime` without a managed manifest.
+pub fn onnx_runtime_available() -> bool {
+    if active_onnx_runtime().is_some() {
+        return true;
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf))
+        .is_some_and(|directory| directory.join("runtime").join("onnxruntime.dll").is_file())
 }
 
 pub fn read_manifest(root: &Path) -> Option<InstalledRuntime> {

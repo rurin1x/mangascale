@@ -3,6 +3,11 @@
   "torch_version": "2.9.1+cu130",
   "cuda_version": "13.0",
   "minimum_driver": "580.65",
+  "runtime_installed_bytes": {
+    "cuda": 2985481791,
+    "cpu": 643941787,
+    "models": 329838489
+  },
   "python": {
     "id": "cpython",
     "filename": "python-3.12.9-embed-amd64.zip",

@@ -35,6 +35,7 @@ struct Launch {
     site_packages: Option<PathBuf>,
     tile: u32,
     label: String,
+    cpu_only: bool,
 }
 
 impl ReferenceUpscaler {
@@ -54,7 +55,19 @@ impl ReferenceUpscaler {
         let Some(mut launch) = launch_for(model, tile) else {
             return Ok(None);
         };
-        if choice == DeviceChoice::Cpu {
+        let device = if choice == DeviceChoice::Auto && launch.cpu_only {
+            DeviceChoice::Cpu
+        } else {
+            choice
+        };
+        if device == DeviceChoice::Nvidia && launch.cpu_only {
+            return Err(OpenError::Session {
+                device,
+                detail: "this runtime contains the CPU PyTorch build; select CPU or Auto."
+                    .to_string(),
+            });
+        }
+        if device == DeviceChoice::Cpu {
             launch.label = launch.label.replace("NVIDIA CUDA", "CPU");
         }
         if !launch.checkpoint.is_file() {
@@ -62,7 +75,7 @@ impl ReferenceUpscaler {
         }
         if !launch.python.is_file() {
             return Err(OpenError::Session {
-                device: choice,
+                device,
                 detail: format!(
                     "the managed PyTorch interpreter is missing: {}",
                     launch.python.display()
@@ -71,7 +84,7 @@ impl ReferenceUpscaler {
         }
         if !launch.worker.is_file() {
             return Err(OpenError::Session {
-                device: choice,
+                device,
                 detail: format!("the PyTorch worker is missing: {}", launch.worker.display()),
             });
         }
@@ -102,7 +115,7 @@ impl ReferenceUpscaler {
             .arg("--dtype")
             .arg(worker_dtype)
             .arg("--device")
-            .arg(if choice == DeviceChoice::Cpu {
+            .arg(if device == DeviceChoice::Cpu {
                 "cpu"
             } else {
                 "cuda"
@@ -127,15 +140,15 @@ impl ReferenceUpscaler {
             command.current_dir(directory);
         }
         let mut child = command.spawn().map_err(|error| OpenError::Session {
-            device: choice,
+            device,
             detail: format!("could not start the PyTorch worker: {error}"),
         })?;
         let stdin = child.stdin.take().ok_or_else(|| OpenError::Session {
-            device: choice,
+            device,
             detail: "PyTorch worker has no stdin".to_string(),
         })?;
         let mut stdout = child.stdout.take().ok_or_else(|| OpenError::Session {
-            device: choice,
+            device,
             detail: "PyTorch worker has no stdout".to_string(),
         })?;
         let mut ready = [0u8; 16];
@@ -149,7 +162,7 @@ impl ReferenceUpscaler {
                 .map(|text| format!(" Worker log: {text}"))
                 .unwrap_or_default();
             return Err(OpenError::Session {
-                device: choice,
+                device,
                 detail: format!(
                     "the PyTorch worker exited before it was ready: {error}.{log} \
                      Install or repair the runtime from Downloads."
@@ -160,7 +173,7 @@ impl ReferenceUpscaler {
             let _ = child.kill();
             let _ = child.wait();
             return Err(OpenError::Session {
-                device: choice,
+                device,
                 detail: "the PyTorch worker returned an incompatible handshake".to_string(),
             });
         }
@@ -176,13 +189,14 @@ impl ReferenceUpscaler {
             let _ = child.kill();
             let _ = child.wait();
             return Err(OpenError::Session {
-                device: choice,
+                device,
                 detail: format!("invalid worker metadata: scale {scale}, tile {tile}"),
             });
         }
         eprintln!(
-            "MangaScale: PyTorch model {} ready on NVIDIA CUDA (scale {scale}, tile {tile})",
-            launch.checkpoint.display()
+            "MangaScale: PyTorch model {} ready on {} (scale {scale}, tile {tile})",
+            launch.checkpoint.display(),
+            launch.label
         );
         Ok(Some(Self {
             child,
@@ -292,6 +306,7 @@ fn launch_for(model: &Path, tile: u32) -> Option<Launch> {
             site_packages: None,
             tile,
             label: "PyTorch / NVIDIA CUDA".to_string(),
+            cpu_only: false,
         });
     }
     let runtime = crate::app::runtimes::active_pytorch_runtime()?;
@@ -302,6 +317,7 @@ fn launch_for(model: &Path, tile: u32) -> Option<Launch> {
         site_packages: runtime.site_packages(),
         tile,
         label: format!("PyTorch {} / NVIDIA CUDA", runtime.manifest.version),
+        cpu_only: runtime.cpu_only(),
     })
 }
 

@@ -28,9 +28,17 @@ pub struct ProvisionLock {
     pub torch_version: String,
     pub cuda_version: String,
     pub minimum_driver: String,
+    pub runtime_installed_bytes: InstalledBytes,
     pub python: Component,
     pub cpu_torch: Component,
     pub wheels: Vec<Component>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct InstalledBytes {
+    pub cuda: u64,
+    pub cpu: u64,
+    pub models: u64,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -70,9 +78,29 @@ impl ProvisionLock {
             .sum()
     }
 
+    pub fn runtime_installed_bytes(&self, kind: ProfileKind) -> u64 {
+        if kind == ProfileKind::Cpu {
+            self.runtime_installed_bytes.cpu
+        } else {
+            self.runtime_installed_bytes.cuda
+        }
+    }
+
+    pub fn installed_bytes(&self, kind: ProfileKind) -> u64 {
+        self.download_bytes(kind)
+            .saturating_add(self.runtime_installed_bytes(kind))
+            .saturating_add(self.runtime_installed_bytes.models)
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if !self.wheels.iter().any(|wheel| wheel.id == "torch") {
             return Err("the component lock has no CUDA torch wheel".to_string());
+        }
+        if self.runtime_installed_bytes.cuda == 0
+            || self.runtime_installed_bytes.cpu == 0
+            || self.runtime_installed_bytes.models == 0
+        {
+            return Err("the component lock has no installed footprint".to_string());
         }
         let all = std::iter::once(&self.python)
             .chain(std::iter::once(&self.cpu_torch))
@@ -121,6 +149,7 @@ pub struct Gpu {
     pub vendor: GpuVendor,
     pub driver: Option<String>,
     pub memory_mb: Option<u64>,
+    pub driver_reliable: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -168,6 +197,7 @@ pub fn detect_hardware() -> Hardware {
             vendor: GpuVendor::Apple,
             driver: None,
             memory_mb: None,
+            driver_reliable: false,
         });
     }
     let selected = gpus
@@ -206,6 +236,7 @@ fn nvidia_smi_gpus() -> Result<Vec<Gpu>, String> {
             vendor: GpuVendor::Nvidia,
             driver,
             memory_mb,
+            driver_reliable: true,
         });
     }
     Ok(gpus)
@@ -238,6 +269,7 @@ fn wmi_gpus() -> Vec<Gpu> {
             vendor,
             driver: (!driver.trim().is_empty()).then(|| driver.trim().to_string()),
             memory_mb: None,
+            driver_reliable: false,
         });
     }
     gpus
@@ -259,6 +291,7 @@ pub fn profiles(hardware: &Hardware, lock: &ProvisionLock) -> Vec<Profile> {
     let driver = selected
         .and_then(|gpu| gpu.driver.as_deref())
         .and_then(version_key);
+    let driver_reliable = selected.is_some_and(|gpu| gpu.driver_reliable);
     let minimum = version_key(&lock.minimum_driver);
     let driver_ok = driver
         .zip(minimum)
@@ -276,6 +309,10 @@ pub fn profiles(hardware: &Hardware, lock: &ProvisionLock) -> Vec<Profile> {
             "The NVIDIA driver version could not be read.".to_string(),
             "driver_unknown",
         )
+    } else if !driver_reliable {
+        // WMI reports the WDDM number, not the NVIDIA marketing version. Let
+        // the install smoke test decide instead of rejecting a valid driver.
+        (String::new(), "")
     } else if !driver_ok {
         (
             format!(
@@ -356,21 +393,15 @@ pub fn stock_models() -> Vec<ModelPackage> {
 }
 
 pub fn setup_required() -> bool {
-    runtimes::active_pytorch_runtime().is_none()
-        || stock_models()
-            .iter()
-            .any(|model| runtimes::installed_model(model).is_none())
-}
-
-pub fn missing_models() -> Vec<ModelPackage> {
-    stock_models()
-        .into_iter()
-        .filter(|model| runtimes::installed_model(model).is_none())
-        .collect()
+    !runtimes::reference_available() && !runtimes::onnx_runtime_available()
 }
 
 pub fn estimated_bytes(lock: &ProvisionLock, kind: ProfileKind) -> u64 {
     lock.download_bytes(kind) + stock_models().iter().map(|model| model.size).sum::<u64>()
+}
+
+pub fn estimated_installed_bytes(lock: &ProvisionLock, kind: ProfileKind) -> u64 {
+    lock.installed_bytes(kind)
 }
 
 fn runtime_id(kind: ProfileKind) -> &'static str {
@@ -413,37 +444,74 @@ pub fn install(
     if !matches!(profile.kind, ProfileKind::Cuda | ProfileKind::Cpu) {
         return Err("This profile is not implemented.".to_string());
     }
-    let needed = estimated_bytes(lock, profile.kind);
-    if let Some(free) = downloads::free_space_for(&runtimes::runtimes_dir())
-        && free < needed.saturating_add(256 * 1024 * 1024)
-    {
-        return Err(format!(
-            "not enough disk space: {} MB free, {} MB needed",
-            free / 1_000_000,
-            needed / 1_000_000
-        ));
+    let runtime_bytes = lock.runtime_installed_bytes(profile.kind);
+    let config_bytes = lock
+        .download_bytes(profile.kind)
+        .saturating_add(lock.runtime_installed_bytes.models);
+    let models_bytes = lock.runtime_installed_bytes.models;
+    let _ = fs::create_dir_all(settings::config_dir());
+    let _ = fs::create_dir_all(crate::app::models_dir());
+    for (directory, needed) in [
+        (runtimes::runtimes_dir(), runtime_bytes),
+        (settings::config_dir(), config_bytes),
+        (crate::app::models_dir(), models_bytes),
+    ] {
+        if let Some(free) = downloads::free_space_for(&directory)
+            && free < needed.saturating_add(256 * 1024 * 1024)
+        {
+            return Err(format!(
+                "not enough disk space in {}: {} MB free, {} MB needed",
+                directory.display(),
+                free / 1_000_000,
+                needed / 1_000_000
+            ));
+        }
     }
+    let _ = fs::create_dir_all(runtimes::runtimes_dir());
+    cleanup_stale_install_dirs(&runtimes::runtimes_dir());
+
+    let requested_id = runtime_id(profile.kind);
+    let version = runtime_version(lock, profile.kind);
     let active = runtimes::active_pytorch_runtime();
-    let installing_runtime = active.is_none();
-    if installing_runtime {
-        let staging = provision_runtime(lock, profile.kind, cancel, &mut progress)?;
-        let models = install_models(cancel, &mut progress)?;
-        smoke_models(&staging, &models, profile.kind, cancel, &mut progress)?;
-        let version = if profile.kind == ProfileKind::Cpu {
-            lock.torch_version
-                .split('+')
-                .next()
-                .unwrap_or(&lock.torch_version)
-                .to_string()
-        } else {
-            lock.torch_version.clone()
-        };
-        activate_runtime(&staging, &version, runtime_id(profile.kind))?;
+    let installing_runtime = active.as_ref().is_none_or(|runtime| {
+        runtime.manifest.id != requested_id || runtime.manifest.version != version
+    });
+
+    let staging = if installing_runtime {
+        Some(provision_runtime(
+            lock,
+            profile.kind,
+            cancel,
+            &mut progress,
+        )?)
     } else {
+        None
+    };
+    let result: Result<(), String> = (|| {
         let models = install_models(cancel, &mut progress)?;
-        let runtime = active.expect("checked above");
-        smoke_models(&runtime.root, &models, profile.kind, cancel, &mut progress)?;
+        let runtime_root = match &staging {
+            Some(staging) => staging.as_path(),
+            None => active
+                .as_ref()
+                .expect("active runtime checked")
+                .root
+                .as_path(),
+        };
+        smoke_models(runtime_root, &models, profile.kind, cancel, &mut progress)?;
+        if let Some(staging) = &staging {
+            activate_runtime(staging, &version, requested_id)?;
+        }
+        Ok(())
+    })();
+    if let Some(staging) = &staging
+        && result.is_err()
+    {
+        let _ = fs::remove_dir_all(staging);
     }
+    if result.is_ok() {
+        let _ = fs::remove_dir_all(settings::config_dir().join("downloads").join("provision"));
+    }
+    result?;
     progress(ProvisionProgress {
         step: SetupStep::Ready,
         detail: String::new(),
@@ -452,6 +520,18 @@ pub fn install(
         total: None,
     });
     Ok(())
+}
+
+fn runtime_version(lock: &ProvisionLock, kind: ProfileKind) -> String {
+    if kind == ProfileKind::Cpu {
+        lock.torch_version
+            .split('+')
+            .next()
+            .unwrap_or(&lock.torch_version)
+            .to_string()
+    } else {
+        lock.torch_version.clone()
+    }
 }
 
 fn install_models(
@@ -537,6 +617,37 @@ fn ensure_component(
     Ok(path)
 }
 
+fn unique_suffix() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default()
+}
+
+fn cleanup_stale_install_dirs(root: &Path) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !name.starts_with('.') || (!name.ends_with(".provision") && !name.ends_with(".previous"))
+        {
+            continue;
+        }
+        let stale = fs::metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age > std::time::Duration::from_secs(6 * 60 * 60));
+        if stale {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+
 fn provision_runtime(
     lock: &ProvisionLock,
     kind: ProfileKind,
@@ -546,7 +657,11 @@ fn provision_runtime(
     let root = runtimes::runtimes_dir();
     fs::create_dir_all(&root).map_err(|error| error.to_string())?;
     let id = runtime_id(kind);
-    let staging = root.join(format!(".{id}-{}.provision", std::process::id()));
+    let staging = root.join(format!(
+        ".{id}-{}-{}.provision",
+        std::process::id(),
+        unique_suffix()
+    ));
     let _ = fs::remove_dir_all(&staging);
     let cache = settings::config_dir().join("downloads").join("provision");
     let result = (|| -> Result<PathBuf, String> {
@@ -565,12 +680,22 @@ fn provision_runtime(
         downloads::extract_zip(&python, &python_root)?;
         // The official embeddable distribution ships an isolated path file.
         // Add the assembled site-packages directory without running pip.
-        let path_file = python_root.join("python312._pth");
-        if let Ok(text) = fs::read_to_string(&path_file) {
-            if !text.contains("../site-packages") {
-                fs::write(&path_file, format!("{text}\n../site-packages\n"))
-                    .map_err(|error| error.to_string())?;
-            }
+        let Some(path_name) = python_path_file_name(&lock.python_version) else {
+            return Err(format!(
+                "invalid Python version in the component lock: {}",
+                lock.python_version
+            ));
+        };
+        let path_file = python_root.join(path_name);
+        let text = fs::read_to_string(&path_file).map_err(|error| {
+            format!(
+                "the Python path file {} is missing: {error}",
+                path_file.display()
+            )
+        })?;
+        if !text.contains("../site-packages") {
+            fs::write(&path_file, format!("{text}\n../site-packages\n"))
+                .map_err(|error| error.to_string())?;
         }
         let site_packages = staging.join("site-packages");
         fs::create_dir_all(&site_packages).map_err(|error| error.to_string())?;
@@ -601,7 +726,8 @@ fn provision_runtime(
             staging.join("runtime.json"),
             serde_json::to_string_pretty(&serde_json::json!({
                 "id": id,
-                "version": lock.torch_version,
+                "version": runtime_version(lock, kind),
+                "device": if kind == ProfileKind::Cpu { "cpu" } else { "cuda" },
                 "backend": "pytorch",
                 "python": "python/python.exe",
                 "worker": "worker/gfisr-reference.py",
@@ -621,6 +747,18 @@ fn provision_runtime(
 
 fn python_size(path: &Path) -> u64 {
     path.metadata().map(|metadata| metadata.len()).unwrap_or(0)
+}
+
+fn python_path_file_name(version: &str) -> Option<String> {
+    let mut parts = version.split('.');
+    let major = parts.next()?;
+    let minor = parts.next()?;
+    if !major.chars().all(|value| value.is_ascii_digit())
+        || !minor.chars().all(|value| value.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(format!("python{major}{minor}._pth"))
 }
 
 fn worker_source() -> Result<PathBuf, String> {
@@ -650,11 +788,7 @@ fn extract_wheel(wheel: &Path, site_packages: &Path, cancel: &AtomicBool) -> Res
         let mut entry = zip.by_index(index).map_err(|error| error.to_string())?;
         let raw = entry.name().map_err(|error| error.to_string())?.to_string();
         let relative = Path::new(&raw);
-        if relative.is_absolute()
-            || relative
-                .components()
-                .any(|component| matches!(component, std::path::Component::ParentDir))
-        {
+        if !downloads::is_safe_archive_member(&raw) {
             return Err(format!("wheel entry escapes the destination: {raw}"));
         }
         let (name, output) = if let Some(rest) = raw.split_once(".data/purelib/") {
@@ -737,8 +871,9 @@ fn smoke_models(
         if let Some(dir) = python.parent() {
             command.current_dir(dir);
         }
-        let output = run_with_timeout(command, PROBE_TIMEOUT)?;
+        let output = run_with_timeout(command, PROBE_TIMEOUT, cancel)?;
         if !output.status.success() {
+            let _ = fs::remove_file(model);
             return Err(format!(
                 "model smoke test failed for {}: {}",
                 model.display(),
@@ -746,6 +881,7 @@ fn smoke_models(
             ));
         }
         if !String::from_utf8_lossy(&output.stdout).contains("PROBE_OK") {
+            let _ = fs::remove_file(model);
             return Err(format!(
                 "model smoke test did not confirm {}",
                 model.display()
@@ -758,6 +894,7 @@ fn smoke_models(
 fn run_with_timeout(
     mut command: Command,
     timeout: Duration,
+    cancel: &AtomicBool,
 ) -> Result<std::process::Output, String> {
     let mut child = command
         .spawn()
@@ -780,6 +917,11 @@ fn run_with_timeout(
                     stderr,
                 });
             }
+            None if cancel.load(Ordering::Relaxed) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("cancelled".to_string());
+            }
             None if started.elapsed() > timeout => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -793,7 +935,11 @@ fn run_with_timeout(
 fn activate_runtime(staging: &Path, version: &str, id: &str) -> Result<(), String> {
     let target = runtimes::runtime_dir(id);
     let root = runtimes::runtimes_dir();
-    let backup = root.join(format!(".{id}-{}.previous", std::process::id()));
+    let backup = root.join(format!(
+        ".{id}-{}-{}.previous",
+        std::process::id(),
+        unique_suffix()
+    ));
     let _ = fs::remove_dir_all(&backup);
     let had_previous = target.exists();
     if had_previous {
@@ -829,6 +975,7 @@ mod tests {
             vendor,
             driver: Some(driver.into()),
             memory_mb: Some(12282),
+            driver_reliable: true,
         }
     }
 
@@ -896,6 +1043,25 @@ mod tests {
     }
 
     #[test]
+    fn wmi_driver_numbers_do_not_reject_cuda() {
+        let hardware = Hardware {
+            os: "windows".into(),
+            arch: "x86_64".into(),
+            gpus: vec![Gpu {
+                name: "test".into(),
+                vendor: GpuVendor::Nvidia,
+                driver: Some("32.0.15.8097".into()),
+                memory_mb: None,
+                driver_reliable: false,
+            }],
+            selected: Some(0),
+            detection_note: None,
+        };
+        let selected_profiles = profiles(&hardware, &lock());
+        assert!(selected_profiles[0].available);
+    }
+
+    #[test]
     fn setup_models_cover_every_stock_preset_model() {
         let ids: Vec<_> = stock_models().into_iter().map(|model| model.id).collect();
         assert!(ids.contains(&"4x_wtp_MangaScale_GfisrV2"));
@@ -945,6 +1111,26 @@ mod tests {
         }
         assert!(extract_wheel(&bad, &site, &cancel).is_err());
         assert!(!directory.join("escape.py").exists());
+        #[cfg(windows)]
+        {
+            let drive = directory.join("drive.whl");
+            let file = fs::File::create(&drive).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            zip.start_file("C:escape.py", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.finish().unwrap();
+            assert!(extract_wheel(&drive, &site, &cancel).is_err());
+        }
         let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn python_path_file_name_uses_major_and_minor() {
+        assert_eq!(
+            python_path_file_name("3.12.9").as_deref(),
+            Some("python312._pth")
+        );
+        assert!(python_path_file_name("3").is_none());
+        assert!(python_path_file_name("three.12").is_none());
     }
 }
