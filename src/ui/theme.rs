@@ -13,4 +13,3 @@ pub const MUTED: u32 = 0xa3a7b0;
 pub const PRIMARY: u32 = 0x975151;
 pub const SUCCESS: u32 = 0x4ade80;
 pub const DANGER: u32 = 0xf87171;
-pub const WARNING: u32 = 0xfbbf24;
