@@ -97,8 +97,9 @@ pub fn save_to(path: &Path, store: &PluginStore) -> Result<(), String> {
     })
 }
 
-/// Read a manifest and verify that its entry can be installed.
-pub fn read_manifest(path: &Path) -> Result<PluginManifest, String> {
+/// Read a manifest and its exact bytes. The bytes are what an install caches,
+/// so a manifest changed after consent cannot alter the installed bundle.
+pub fn read_manifest_bytes(path: &Path) -> Result<(PluginManifest, Vec<u8>), String> {
     let metadata = std::fs::metadata(path).map_err(|error| error.to_string())?;
     if metadata.len() > crate::compat::MAX_MANIFEST_BYTES as u64 {
         return Err(format!(
@@ -107,8 +108,14 @@ pub fn read_manifest(path: &Path) -> Result<PluginManifest, String> {
             crate::compat::MAX_MANIFEST_BYTES
         ));
     }
-    let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
-    parse_manifest(&text).map_err(|error| error.to_string())
+    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+    let text = std::str::from_utf8(&bytes).map_err(|error| error.to_string())?;
+    let manifest = parse_manifest(text).map_err(|error| error.to_string())?;
+    Ok((manifest, bytes))
+}
+
+pub fn read_manifest(path: &Path) -> Result<PluginManifest, String> {
+    read_manifest_bytes(path).map(|(manifest, _)| manifest)
 }
 
 pub fn verify_entry(manifest: &PluginManifest, source_manifest: &Path) -> Result<(), String> {
@@ -158,9 +165,16 @@ fn checked_entry(
 pub fn install(
     manifest: PluginManifest,
     source_manifest: &Path,
+    manifest_bytes: &[u8],
     granted: Vec<String>,
 ) -> Result<InstalledPlugin, String> {
-    install_into(&cache_root(), manifest, source_manifest, granted)
+    install_into(
+        &cache_root(),
+        manifest,
+        source_manifest,
+        manifest_bytes,
+        granted,
+    )
 }
 
 /// Copy the checked bundle into `cache_root/<id>`.
@@ -168,6 +182,7 @@ pub fn install_into(
     cache_root: &Path,
     manifest: PluginManifest,
     source_manifest: &Path,
+    manifest_bytes: &[u8],
     granted: Vec<String>,
 ) -> Result<InstalledPlugin, String> {
     let source_manifest = source_manifest
@@ -184,7 +199,7 @@ pub fn install_into(
         .unwrap_or_default();
     std::fs::create_dir_all(cache_root).map_err(|error| error.to_string())?;
     let temp = cache_root.join(format!(".install-{}-{stamp}", manifest.id));
-    if let Err(error) = copy_bundle(&source_dir, &temp, &manifest, &source_manifest) {
+    if let Err(error) = copy_bundle(&source_dir, &temp, &manifest, manifest_bytes) {
         let _ = std::fs::remove_dir_all(&temp);
         return Err(error);
     }
@@ -215,7 +230,7 @@ fn copy_bundle(
     source_dir: &Path,
     target_dir: &Path,
     manifest: &PluginManifest,
-    source_manifest: &Path,
+    manifest_bytes: &[u8],
 ) -> Result<(), String> {
     std::fs::create_dir_all(target_dir).map_err(|error| error.to_string())?;
     let root = source_dir
@@ -264,7 +279,6 @@ fn copy_bundle(
             std::fs::copy(&canonical, &destination).map_err(|error| error.to_string())?;
         }
     }
-    let manifest_bytes = std::fs::read(source_manifest).map_err(|error| error.to_string())?;
     std::fs::write(target_dir.join("plugin.json"), manifest_bytes)
         .map_err(|error| error.to_string())?;
     // The copied entry must still be where the cached manifest says it is.
@@ -293,20 +307,29 @@ mod tests {
         );
         let manifest_path = source.join("plugin.json");
         std::fs::write(&manifest_path, &manifest_text).unwrap();
-        let manifest = read_manifest(&manifest_path).unwrap();
+        let (manifest, manifest_bytes) = read_manifest_bytes(&manifest_path).unwrap();
+        // The consent card approved this text; changing the source manifest
+        // before install must not change the cached bytes.
+        std::fs::write(&manifest_path, b"{}").unwrap();
         let cache = dir.join("cache");
         let installed = install_into(
             &cache,
             manifest.clone(),
             &manifest_path,
+            &manifest_bytes,
             vec!["pipeline".into()],
         )
         .unwrap();
         assert!(installed.cached_manifest.is_file());
+        assert_eq!(
+            std::fs::read_to_string(&installed.cached_manifest).unwrap(),
+            manifest_text
+        );
         assert_eq!(installed.granted, vec!["pipeline".to_string()]);
 
         std::fs::write(source.join("index.js"), b"changed").unwrap();
-        let error = install_into(&cache, manifest, &manifest_path, vec![]).unwrap_err();
+        let error =
+            install_into(&cache, manifest, &manifest_path, &manifest_bytes, vec![]).unwrap_err();
         assert!(error.contains("integrity"));
         let _ = std::fs::remove_dir_all(&dir);
     }

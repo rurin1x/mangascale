@@ -340,6 +340,7 @@ enum Severity {
 #[derive(Clone, Debug)]
 struct PluginPreview {
     manifest: compat::PluginManifest,
+    manifest_bytes: Vec<u8>,
     source: PathBuf,
 }
 
@@ -1260,7 +1261,7 @@ impl Workspace {
         if let Some(node) = self.nodes.iter_mut().find(|node| node.id == id) {
             match (&mut node.node, field) {
                 (EditorNode::Reader { mode, .. }, ChoiceField::ReaderMode) => {
-                    *mode = cycle(mode, &["gray", "rgb", "dynamic"]).to_string()
+                    *mode = cycle(mode, &["rgb", "gray", "dynamic"]).to_string()
                 }
                 (EditorNode::Upscale { dtype, .. }, ChoiceField::Dtype) => {
                     *dtype = cycle(dtype, &["F32", "F16", "BF16"]).to_string()
@@ -1602,10 +1603,10 @@ impl Workspace {
         }
     }
 
-    fn diagnostics(&self) -> Vec<Diagnostic> {
+    fn diagnostics_for(&self, nodes: &[EditorPipelineNode]) -> Vec<Diagnostic> {
         let strings = i18n::diagnostic_strings(self.locale);
         let mut found = Vec::new();
-        if self.nodes.is_empty() {
+        if nodes.is_empty() {
             found.push(Diagnostic {
                 node: None,
                 severity: Severity::Error,
@@ -1613,7 +1614,7 @@ impl Workspace {
             });
             return found;
         }
-        let active: Vec<_> = self.nodes.iter().filter(|node| node.enabled).collect();
+        let active: Vec<_> = nodes.iter().filter(|node| node.enabled).collect();
         if active.is_empty() {
             found.push(Diagnostic {
                 node: None,
@@ -1677,7 +1678,7 @@ impl Workspace {
             }
         }
         let mut first_model: Option<&ModelRef> = None;
-        for node in &self.nodes {
+        for node in nodes {
             let id = node.id;
             let mut push = |severity: Severity, text: String| {
                 found.push(Diagnostic {
@@ -1996,14 +1997,18 @@ impl Workspace {
         found
     }
 
-    fn preflight(&self) -> Option<String> {
+    fn diagnostics(&self) -> Vec<Diagnostic> {
+        self.diagnostics_for(&self.nodes)
+    }
+
+    fn preflight_for(&self, nodes: &[EditorPipelineNode], output: Option<&Path>) -> Option<String> {
         if self.source.is_none() {
             return Some(self.t().run_no_source.to_string());
         }
-        if self.output.is_none() {
+        let Some(output) = output else {
             return Some(self.t().run_no_output.to_string());
-        }
-        if let (Some(source), Some(output)) = (&self.source, &self.output) {
+        };
+        if let Some(source) = &self.source {
             let same = source == output
                 || std::fs::canonicalize(source)
                     .ok()
@@ -2017,8 +2022,9 @@ impl Workspace {
             }
             let source_abs = std::fs::canonicalize(source)
                 .unwrap_or_else(|_| std::path::absolute(source).unwrap_or_else(|_| source.clone()));
-            let output_abs = std::fs::canonicalize(output)
-                .unwrap_or_else(|_| std::path::absolute(output).unwrap_or_else(|_| output.clone()));
+            let output_abs = std::fs::canonicalize(output).unwrap_or_else(|_| {
+                std::path::absolute(output).unwrap_or_else(|_| output.to_path_buf())
+            });
             if output_abs.starts_with(&source_abs) {
                 return Some(match self.locale {
                     Locale::En => {
@@ -2030,8 +2036,7 @@ impl Workspace {
                 });
             }
         }
-        let model = self
-            .nodes
+        let model = nodes
             .iter()
             .filter(|node| node.enabled)
             .find_map(|node| match &node.node {
@@ -2043,8 +2048,7 @@ impl Workspace {
         {
             return Some(format!("{}: {}", self.t().run_no_model, model_name(&model)));
         }
-        let enabled: Vec<&EditorPipelineNode> =
-            self.nodes.iter().filter(|node| node.enabled).collect();
+        let enabled: Vec<&EditorPipelineNode> = nodes.iter().filter(|node| node.enabled).collect();
         if enabled
             .iter()
             .filter(|node| matches!(node.node, EditorNode::Reader { .. }))
@@ -2124,11 +2128,20 @@ impl Workspace {
         None
     }
 
+    fn preflight(&self) -> Option<String> {
+        self.preflight_for(&self.nodes, self.output.as_deref())
+    }
+
     fn start_run(&mut self, cx: &mut Context<Self>) {
         if self.running.is_some() || self.plugin_pending || self.extracting {
             return;
         }
         self.finish_inline_edit(cx);
+        if matches!(self.editing, Some(Editing::Code)) {
+            self.panel = PanelTab::Code;
+            cx.notify();
+            return;
+        }
         self.dismiss_overlays();
         let workers: Vec<InstalledPlugin> = self.plugin_store.workers().cloned().collect();
         if workers.is_empty() {
@@ -2246,13 +2259,13 @@ impl Workspace {
             cx.notify();
             return;
         };
-        if let Some(issue) = self.preflight() {
+        if let Some(issue) = self.preflight_for(&nodes, Some(output.as_path())) {
             self.notice = Some(issue);
             self.panel = PanelTab::Run;
             cx.notify();
             return;
         }
-        let diagnostics = self.diagnostics();
+        let diagnostics = self.diagnostics_for(&nodes);
         let errors = diagnostics
             .iter()
             .filter(|diagnostic| diagnostic.severity == Severity::Error)
@@ -3989,7 +4002,7 @@ impl Workspace {
                         if *tiler == Tiler::Exact {
                             "exact"
                         } else {
-                            "max"
+                            "no_tiling"
                         },
                         id,
                         ChoiceField::Tiler,
@@ -7263,7 +7276,7 @@ impl Workspace {
         };
         let path = absolute_path(&path);
         self.plugin_path_text = path.display().to_string();
-        let manifest = match plugin_store::read_manifest(&path) {
+        let (manifest, manifest_bytes) = match plugin_store::read_manifest_bytes(&path) {
             Ok(manifest) => manifest,
             Err(error) => {
                 self.notice = Some(format!("{}{error}", p.manifest_error));
@@ -7296,6 +7309,7 @@ impl Workspace {
         self.plugin_denied.clear();
         self.plugin_preview = Some(PluginPreview {
             manifest,
+            manifest_bytes,
             source: path,
         });
         self.notice = None;
@@ -7303,6 +7317,9 @@ impl Workspace {
     }
 
     fn confirm_plugin_install(&mut self, cx: &mut Context<Self>) {
+        if self.plugin_pending {
+            return;
+        }
         let p = i18n::plugin_strings(self.locale);
         let Some(preview) = self.plugin_preview.take() else {
             return;
@@ -7314,8 +7331,16 @@ impl Workspace {
             .filter(|cap| !self.plugin_denied.iter().any(|denied| denied == *cap))
             .cloned()
             .collect();
-        match plugin_store::install(preview.manifest.clone(), &preview.source, granted) {
-            Ok(plugin) => {
+        match plugin_store::install(
+            preview.manifest.clone(),
+            &preview.source,
+            &preview.manifest_bytes,
+            granted,
+        ) {
+            Ok(mut plugin) => {
+                if let Some(existing) = self.plugin_store.get(&plugin.manifest.id) {
+                    plugin.enabled = existing.enabled;
+                }
                 let name = plugin.manifest.name.clone();
                 let page = plugin.manifest.sandbox == compat::Sandbox::Page;
                 self.plugin_store.upsert(plugin);
@@ -7354,6 +7379,9 @@ impl Workspace {
     }
 
     fn remove_plugin(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.plugin_pending {
+            return;
+        }
         let p = i18n::plugin_strings(self.locale);
         let Some(plugin) = self.plugin_store.remove(id) else {
             return;
@@ -8134,10 +8162,10 @@ fn cycle_filter(filter: parity::ResizeFilter) -> parity::ResizeFilter {
 fn cycle_cvt(value: parity::CvtColorType) -> parity::CvtColorType {
     use parity::CvtColorType::*;
     match value {
-        Rgb2Gray2020 => Rgb2Gray709,
-        Rgb2Gray709 => Rgb2Gray,
-        Rgb2Gray => Gray2Rgb,
-        Gray2Rgb => Rgb2Gray2020,
+        Rgb2Gray => Rgb2Gray709,
+        Rgb2Gray709 => Rgb2Gray2020,
+        Rgb2Gray2020 => Gray2Rgb,
+        Gray2Rgb => Rgb2Gray,
     }
 }
 
@@ -8696,21 +8724,54 @@ fn run_process_with_timeout(
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|error| error.to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "plugin host stdout is unavailable".to_string())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "plugin host stderr is unavailable".to_string())?;
+    let read = |mut pipe: Box<dyn std::io::Read + Send>| {
+        std::thread::spawn(move || {
+            use std::io::Read as _;
+            let mut bytes = Vec::new();
+            let _ = pipe.read_to_end(&mut bytes);
+            bytes
+        })
+    };
+    let stdout = read(Box::new(stdout));
+    let stderr = read(Box::new(stderr));
+    let collect = || {
+        (
+            stdout.join().unwrap_or_default(),
+            stderr.join().unwrap_or_default(),
+        )
+    };
     let started = Instant::now();
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => return child.wait_with_output().map_err(|error| error.to_string()),
+            Ok(Some(status)) => {
+                let (stdout, stderr) = collect();
+                return Ok(std::process::Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
             Ok(None) if started.elapsed() < limit => {
                 std::thread::sleep(Duration::from_millis(50));
             }
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = collect();
                 return Err(format!("plugin host timed out after {} s", limit.as_secs()));
             }
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = collect();
                 return Err(error.to_string());
             }
         }
