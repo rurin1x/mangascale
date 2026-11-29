@@ -12,10 +12,10 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Application, Bounds, ClickEvent, Context, CursorStyle, FocusHandle,
-    FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
-    Render, SharedString, Task, Window, WindowBounds, WindowOptions, actions, div, img, px, rgb,
-    size,
+    Animation, AnimationExt, AnyElement, App, Application, Bounds, ClickEvent, Context,
+    CursorStyle, FocusHandle, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, Point, Render, SharedString, Task, Window,
+    WindowBounds, WindowOptions, actions, div, img, px, rgb, size,
 };
 use image::{Frame as ImageFrame, RgbaImage};
 
@@ -260,6 +260,36 @@ struct Job {
     cancel: Arc<AtomicBool>,
 }
 
+#[derive(Clone)]
+struct DragCard {
+    id: u64,
+    label: SharedString,
+    position: Point<gpui::Pixels>,
+}
+
+impl Render for DragCard {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .pl(self.position.x - px(80.))
+            .pt(self.position.y - px(18.))
+            .child(
+                div()
+                    .w(px(160.))
+                    .h(px(36.))
+                    .flex()
+                    .items_center()
+                    .px(px(10.))
+                    .rounded_md()
+                    .bg(rgb(theme::SURFACE_STRONG))
+                    .border_1()
+                    .border_color(rgb(theme::PRIMARY))
+                    .text_xs()
+                    .shadow_md()
+                    .child(self.label.clone()),
+            )
+    }
+}
+
 struct Workspace {
     settings: Settings,
     locale: Locale,
@@ -284,6 +314,10 @@ struct Workspace {
     left_width: f32,
     right_width: f32,
     resizing: Option<(bool, f32, f32)>,
+    resizing_code: Option<(f32, f32)>,
+    code_width: f32,
+    drag_target: Option<u64>,
+    card_menu: Option<u64>,
     running: Option<Running>,
     job: Option<Job>,
     poll_task: Option<Task<()>>,
@@ -350,6 +384,10 @@ impl Workspace {
             left_width: SIDE_WIDTH,
             right_width: RIGHT_WIDTH,
             resizing: None,
+            resizing_code: None,
+            code_width: 270.,
+            drag_target: None,
+            card_menu: None,
             running: None,
             job: None,
             poll_task: None,
@@ -655,6 +693,32 @@ impl Workspace {
         }
         let item = self.nodes.remove(index);
         self.nodes.insert(target, item);
+        cx.notify();
+    }
+
+    fn drop_card(&mut self, id: u64, target_index: usize, cx: &mut Context<Self>) {
+        let Some(from) = self.nodes.iter().position(|node| node.id == id) else {
+            return;
+        };
+        if self
+            .nodes
+            .get(target_index)
+            .is_some_and(|node| node.id == id)
+        {
+            self.drag_target = None;
+            cx.notify();
+            return;
+        }
+        let item = self.nodes.remove(from);
+        let target = if from < target_index {
+            target_index.saturating_sub(1)
+        } else {
+            target_index
+        }
+        .min(self.nodes.len());
+        self.nodes.insert(target, item);
+        self.selected = Some(id);
+        self.drag_target = None;
         cx.notify();
     }
 
@@ -1361,6 +1425,14 @@ impl Workspace {
     }
 
     fn resize_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((start_x, start_width)) = self.resizing_code {
+            if event.dragging() {
+                let delta = f32::from(event.position.x) - start_x;
+                self.code_width = (start_width - delta).clamp(220., 520.);
+                cx.notify();
+            }
+            return;
+        }
         let Some((left, start_x, start_width)) = self.resizing else {
             return;
         };
@@ -1380,9 +1452,26 @@ impl Workspace {
     }
 
     fn end_resize(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.resizing.take().is_some() {
+        let changed = self.resizing.take().is_some() | self.resizing_code.take().is_some();
+        if changed {
             cx.notify();
         }
+    }
+
+    fn code_splitter(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .w(px(6.))
+            .h_full()
+            .flex_shrink_0()
+            .cursor(CursorStyle::ResizeLeftRight)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    this.resizing_code = Some((f32::from(event.position.x), this.code_width));
+                    cx.notify();
+                }),
+            )
+            .into_any_element()
     }
 
     fn splitter(&mut self, left: bool, cx: &mut Context<Self>) -> AnyElement {
@@ -1652,7 +1741,7 @@ impl Workspace {
         div()
             .flex()
             .flex_col()
-            .w(px(270.))
+            .w(px(self.code_width))
             .flex_shrink_0()
             .gap(px(8.))
             .bg(rgb(theme::SURFACE))
@@ -1756,12 +1845,19 @@ impl Workspace {
                     .flex_1()
                     .min_h(px(0.))
                     .overflow_y_scroll()
-                    .child(body),
+                    .child(body)
+                    .with_animation(
+                        SharedString::from(format!("panel-body-{}", self.panel as u8)),
+                        Animation::new(Duration::from_millis(140)),
+                        |element, delta| element.opacity(0.4 + 0.6 * delta),
+                    ),
             )
             .into_any_element()
     }
 
     fn node_card(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.t();
+        let can_delete = self.nodes.len() > 1;
         let node = self.nodes[index].clone();
         let id = node.id;
         let selected = self.selected == Some(id);
@@ -1787,6 +1883,7 @@ impl Workspace {
                 cx.notify();
             },
         );
+        let drag_label: SharedString = label.clone().into();
         div()
             .id(SharedString::from(format!("card-{id}")))
             .flex()
@@ -1794,12 +1891,23 @@ impl Workspace {
             .rounded_md()
             .bg(rgb(theme::SURFACE_STRONG))
             .border_1()
-            .border_color(rgb(if selected {
+            .border_color(rgb(if self.drag_target == Some(id) || selected {
                 theme::PRIMARY
             } else {
                 theme::BORDER
             }))
             .opacity(if node.enabled { 1.0 } else { 0.55 })
+            .on_drag_move::<DragCard>(cx.listener(
+                move |this, _: &gpui::DragMoveEvent<DragCard>, _, cx| {
+                    if this.drag_target != Some(id) {
+                        this.drag_target = Some(id);
+                        cx.notify();
+                    }
+                },
+            ))
+            .on_drop(cx.listener(move |this, drag: &DragCard, _, cx| {
+                this.drop_card(drag.id, index, cx);
+            }))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.selected = Some(id);
                 cx.notify();
@@ -1811,7 +1919,28 @@ impl Workspace {
                     .gap(px(9.))
                     .h(px(44.))
                     .px(px(12.))
-                    .child(div().text_sm().text_color(rgb(theme::MUTED)).child("⠿"))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("drag-{id}")))
+                            .px(px(2.))
+                            .cursor(CursorStyle::OpenHand)
+                            .text_sm()
+                            .text_color(rgb(theme::MUTED))
+                            .child("⠿")
+                            .on_drag(
+                                DragCard {
+                                    id,
+                                    label: drag_label.clone(),
+                                    position: Point::default(),
+                                },
+                                |info: &DragCard, position, _, cx| {
+                                    cx.new(|_| DragCard {
+                                        position,
+                                        ..info.clone()
+                                    })
+                                },
+                            ),
+                    )
                     .child(toggle)
                     .child(
                         div()
@@ -1870,6 +1999,22 @@ impl Workspace {
                     )
                     .child(
                         div()
+                            .id(SharedString::from(format!("menu-{id}")))
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(rgb(theme::MUTED))
+                            .hover(|style| style.bg(rgb(theme::FIELD)))
+                            .child("⋯")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.card_menu = (this.card_menu != Some(id)).then_some(id);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
                             .id(SharedString::from(format!("chevron-{id}")))
                             .text_sm()
                             .text_color(rgb(theme::MUTED))
@@ -1885,6 +2030,65 @@ impl Workspace {
                             })),
                     ),
             )
+            .when(self.card_menu == Some(id), |this| {
+                let enabled = node.enabled;
+                this.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(2.))
+                        .px(px(10.))
+                        .pb(px(6.))
+                        .child(self.text_button(
+                            if enabled {
+                                t.menu_disable
+                            } else {
+                                t.menu_enable
+                            },
+                            false,
+                            true,
+                            cx,
+                            move |this, cx| {
+                                if let Some(item) = this.nodes.iter_mut().find(|item| item.id == id)
+                                {
+                                    item.enabled = !item.enabled;
+                                }
+                                this.card_menu = None;
+                                cx.notify();
+                            },
+                        ))
+                        .child(self.text_button(
+                            t.menu_move_up,
+                            false,
+                            true,
+                            cx,
+                            move |this, cx| {
+                                this.card_menu = None;
+                                this.move_node(id, -1, cx);
+                            },
+                        ))
+                        .child(self.text_button(
+                            t.menu_move_down,
+                            false,
+                            true,
+                            cx,
+                            move |this, cx| {
+                                this.card_menu = None;
+                                this.move_node(id, 1, cx);
+                            },
+                        ))
+                        .child(self.text_button(
+                            t.menu_delete,
+                            false,
+                            can_delete,
+                            cx,
+                            move |this, cx| {
+                                this.card_menu = None;
+                                this.remove_node(id, cx);
+                            },
+                        )),
+                )
+            })
             .when_some(body, |this, body| {
                 this.child(
                     div()
@@ -3309,6 +3513,7 @@ impl Render for Workspace {
                             .child(self.splitter(true, cx))
                     })
                     .child(self.center_column(cx))
+                    .child(self.code_splitter(cx))
                     .child(self.code_column(cx))
                     .when(self.show_right, |this| {
                         this.child(self.splitter(false, cx))
@@ -3519,8 +3724,8 @@ fn preset_labels(preset: StockPreset, locale: Locale) -> (&'static str, &'static
         (StockPreset::Mangascale, Locale::Ru) => ("Mangascale", "GFISR · уровни · серый"),
         (StockPreset::ColorMosrl, Locale::En) => ("Default color", "MOSR · color"),
         (StockPreset::ColorMosrl, Locale::Ru) => ("Цветной", "MOSR · цвет"),
-        (StockPreset::ColorHeavy, Locale::En) => ("Heavy color", "DAT BF16 · color"),
-        (StockPreset::ColorHeavy, Locale::Ru) => ("Тяжелый цвет", "DAT BF16 · цвет"),
+        (StockPreset::ColorHeavy, Locale::En) => ("Heavy color", "DAT F32 · 64 px export"),
+        (StockPreset::ColorHeavy, Locale::Ru) => ("Тяжелый цвет", "DAT F32 · экспорт 64 px"),
     }
 }
 
