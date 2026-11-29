@@ -1167,9 +1167,7 @@ pub fn run(
                     }]));
                 }
                 let rgb = frame.to_rgb8();
-                let upscaled =
-                    backend.upscale(&rgb, *tiler, *exact_tiler_size, progress, cancel)?;
-                frame = Frame::from_rgb8(&upscaled);
+                frame = backend.upscale_float(&rgb, *tiler, *exact_tiler_size, progress, cancel)?;
                 if let Some(target) = target_scale
                     && (target - model_scale as f32).abs() > f32::EPSILON
                 {

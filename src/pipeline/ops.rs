@@ -405,15 +405,18 @@ pub fn cvt_color(frame: &mut Frame, kind: CvtColorType) {
         CvtColorType::Rgb2Gray | CvtColorType::Rgb2Gray709 | CvtColorType::Rgb2Gray2020
             if frame.channels == 3 =>
         {
-            let (kr, kg, kb) = match kind {
-                CvtColorType::Rgb2Gray => (0.299, 0.587, 0.114),
-                CvtColorType::Rgb2Gray709 => (0.2126, 0.7152, 0.0722),
-                CvtColorType::Rgb2Gray2020 => (0.2627, 0.6780, 0.0593),
+            let (kr, kb) = match kind {
+                CvtColorType::Rgb2Gray => (0.299, 0.114),
+                CvtColorType::Rgb2Gray709 => (0.2126, 0.0722),
+                CvtColorType::Rgb2Gray2020 => (0.2627, 0.0593),
                 _ => unreachable!(),
             };
+            // Match pepeline's F32 conversion: KG is derived and the three
+            // lanes are evaluated as fused multiply-adds in R, G, B order.
+            let kg = 1.0 - kr - kb;
             let mut data = Vec::with_capacity(frame.pixel_count());
             for pixel in frame.data.as_chunks::<3>().0 {
-                data.push(kr * pixel[0] + kg * pixel[1] + kb * pixel[2]);
+                data.push(pixel[0].mul_add(kr, pixel[1].mul_add(kg, pixel[2] * kb)));
             }
             frame.channels = 1;
             frame.data = data;
@@ -470,5 +473,12 @@ mod tests {
             assert_eq!((out.width, out.height), (4, 16));
             assert!(out.data.iter().all(|value| value.is_finite()));
         }
+    }
+
+    #[test]
+    fn rgb_to_gray_2020_matches_reference_fma_bits() {
+        let mut frame = Frame::new(1, 1, 3, vec![0.2, 0.4, 0.6]);
+        cvt_color(&mut frame, CvtColorType::Rgb2Gray2020);
+        assert_eq!(frame.data[0].to_bits(), 0x3eb7_f8cb);
     }
 }

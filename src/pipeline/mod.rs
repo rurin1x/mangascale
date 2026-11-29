@@ -220,6 +220,19 @@ pub trait UpscaleBackend {
         progress: ProgressFn<'_>,
         cancel: &AtomicBool,
     ) -> Result<RgbImage, RunError>;
+
+    /// Keep the model's float output until the writer, as the reference does.
+    fn upscale_float(
+        &mut self,
+        input: &RgbImage,
+        tiler: Tiler,
+        tile: u32,
+        progress: ProgressFn<'_>,
+        cancel: &AtomicBool,
+    ) -> Result<frame::Frame, RunError> {
+        let image = self.upscale(input, tiler, tile, progress, cancel)?;
+        Ok(frame::Frame::from_rgb8(&image))
+    }
 }
 
 #[derive(Clone, Debug)]

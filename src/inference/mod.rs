@@ -20,6 +20,7 @@ use ort::session::builder::SessionBuilder;
 use ort::value::Tensor;
 use serde::{Deserialize, Serialize};
 
+use crate::pipeline::frame::Frame;
 use crate::pipeline::{
     MAX_IMAGE_PIXELS, Progress, ProgressFn, RunError, TILE_OVERLAP, Tiler, UpscaleBackend,
 };
@@ -596,6 +597,19 @@ impl UpscaleBackend for Upscaler {
         progress: ProgressFn<'_>,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<RgbImage, RunError> {
+        Ok(self
+            .upscale_float(input, tiler, tile, progress, cancel)?
+            .to_rgb8())
+    }
+
+    fn upscale_float(
+        &mut self,
+        input: &RgbImage,
+        tiler: Tiler,
+        tile: u32,
+        progress: ProgressFn<'_>,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Frame, RunError> {
         let scale = self.info.scale;
         let (width, height) = input.dimensions();
         let output_pixels = (width as u64 * scale as u64) * (height as u64 * scale as u64);
@@ -624,7 +638,7 @@ impl UpscaleBackend for Upscaler {
         if total == 1 {
             let (out_width, out_height, data) = self.run_tile(input)?;
             progress(Progress::Tiles { done: 1, total });
-            return rgb_from_float(data, out_width, out_height);
+            return Ok(Frame::new(out_width, out_height, 3, data));
         }
 
         let mut result = TileBlender::new(width * scale, height * scale, 3, Axis::Y);
@@ -668,25 +682,13 @@ impl UpscaleBackend for Upscaler {
             );
         }
 
-        rgb_from_float(result.into_data(), width * scale, height * scale)
+        Ok(Frame::new(
+            width * scale,
+            height * scale,
+            3,
+            result.into_data(),
+        ))
     }
-}
-
-fn rgb_from_float(data: Vec<f32>, width: u32, height: u32) -> Result<RgbImage, RunError> {
-    let mut bytes = vec![0u8; (width as usize) * (height as usize) * 3];
-    for (target, source) in bytes
-        .as_chunks_mut::<3>()
-        .0
-        .iter_mut()
-        .zip(data.as_chunks::<3>().0)
-    {
-        for channel in 0..3 {
-            target[channel] = (source[channel].clamp(0.0, 1.0) * 255.0).round() as u8;
-        }
-    }
-    RgbImage::from_raw(width, height, bytes).ok_or_else(|| RunError::Backend {
-        detail: "the result buffer has the wrong size".to_string(),
-    })
 }
 
 #[cfg(test)]
