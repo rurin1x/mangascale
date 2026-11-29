@@ -48,12 +48,15 @@ impl ReferenceUpscaler {
         dtype: &str,
         tile: u32,
     ) -> Result<Option<Self>, OpenError> {
-        if choice == DeviceChoice::Cpu || !is_torch_checkpoint(model) {
+        if !is_torch_checkpoint(model) {
             return Ok(None);
         }
-        let Some(launch) = launch_for(model, tile) else {
+        let Some(mut launch) = launch_for(model, tile) else {
             return Ok(None);
         };
+        if choice == DeviceChoice::Cpu {
+            launch.label = launch.label.replace("NVIDIA CUDA", "CPU");
+        }
         if !launch.checkpoint.is_file() {
             return Err(OpenError::MissingFile(launch.checkpoint));
         }
@@ -98,6 +101,12 @@ impl ReferenceUpscaler {
             .arg(launch.tile.to_string())
             .arg("--dtype")
             .arg(worker_dtype)
+            .arg("--device")
+            .arg(if choice == DeviceChoice::Cpu {
+                "cpu"
+            } else {
+                "cuda"
+            })
             .env("PYTHONUNBUFFERED", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

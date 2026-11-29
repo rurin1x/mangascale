@@ -26,7 +26,7 @@ use super::theme;
 use crate::app::plugins::{self as plugin_store, InstalledPlugin, PluginStore};
 use crate::app::presets::{self as preset_store, PresetStore};
 use crate::app::settings::{self, LanguageChoice, Settings};
-use crate::app::{downloads, runtimes, updates};
+use crate::app::{downloads, provision, runtimes, updates};
 use crate::compat;
 use crate::inference::{self, DeviceChoice, EngineChoice};
 use crate::pipeline::parity::{self, EditorNode, EditorPipelineNode, ModelRef, StockPreset};
@@ -371,7 +371,6 @@ struct ResultView {
 #[derive(Clone)]
 enum AssetKind {
     Runtime(runtimes::RuntimePackage),
-    RuntimeArchive(runtimes::RuntimePackage, PathBuf),
     Model(runtimes::ModelPackage),
     Update(updates::Release),
 }
@@ -379,9 +378,7 @@ enum AssetKind {
 impl AssetKind {
     fn label(&self) -> String {
         match self {
-            Self::Runtime(package) | Self::RuntimeArchive(package, _) => {
-                package.display.to_string()
-            }
+            Self::Runtime(package) => package.display.to_string(),
             Self::Model(package) => package.display.to_string(),
             Self::Update(release) => release.tag_name.clone(),
         }
@@ -403,6 +400,20 @@ struct AssetJob {
 
 struct UpdateCheck {
     result: Arc<Mutex<Option<Result<updates::Release, String>>>>,
+}
+
+struct SetupJob {
+    progress: Arc<Mutex<provision::ProvisionProgress>>,
+    result: Arc<Mutex<Option<Result<(), String>>>>,
+    cancel: Arc<AtomicBool>,
+}
+
+struct SetupState {
+    hardware: provision::Hardware,
+    profiles: Vec<provision::Profile>,
+    selected: usize,
+    error: Option<String>,
+    job: Option<SetupJob>,
 }
 
 enum JobEvent {
@@ -535,6 +546,7 @@ struct Workspace {
     plugin_path_text: String,
     plugin_catalog_open: bool,
     extracting: bool,
+    environment_ready: bool,
     unarchive_done: Option<PathBuf>,
     asset_job: Option<AssetJob>,
     asset_retry: Option<AssetKind>,
@@ -545,6 +557,8 @@ struct Workspace {
     update_release: Option<updates::Release>,
     update_error: Option<String>,
     update_staged: Option<String>,
+    setup: Option<SetupState>,
+    setup_poll: Option<Task<()>>,
     notice: Option<String>,
     settings_error: Option<String>,
     run_log: VecDeque<String>,
@@ -665,6 +679,7 @@ impl Workspace {
             plugin_path_text: String::new(),
             plugin_catalog_open: false,
             extracting: false,
+            environment_ready: false,
             unarchive_done: None,
             asset_job: None,
             asset_retry: None,
@@ -675,11 +690,32 @@ impl Workspace {
             update_release: None,
             update_error: None,
             update_staged: None,
+            setup: None,
+            setup_poll: None,
             notice,
             run_log: VecDeque::new(),
             settings_error,
         };
         workspace.sync_paths();
+        workspace.environment_ready = !provision::setup_required();
+        if !workspace.environment_ready {
+            let hardware = provision::detect_hardware();
+            let (profiles, error) = match provision::lock() {
+                Ok(lock) => (provision::profiles(&hardware, &lock), None),
+                Err(error) => (Vec::new(), Some(error)),
+            };
+            let selected = profiles
+                .iter()
+                .position(|profile| profile.available)
+                .unwrap_or(0);
+            workspace.setup = Some(SetupState {
+                hardware,
+                profiles,
+                selected,
+                error,
+                job: None,
+            });
+        }
         if let Some(file) = workspace.source_file.clone().or_else(|| {
             workspace.source.as_deref().and_then(|source| {
                 collect_files(source, false)
@@ -2270,6 +2306,15 @@ impl Workspace {
     fn start_run(&mut self, cx: &mut Context<Self>) {
         if self.running.is_some() || self.plugin_pending || self.extracting {
             return;
+        }
+        if !self.environment_ready || provision::setup_required() {
+            self.environment_ready = !provision::setup_required();
+            if !self.environment_ready {
+                self.notice = Some(self.t().setup_required_run.to_string());
+                self.panel = PanelTab::Downloads;
+                cx.notify();
+                return;
+            }
         }
         self.finish_inline_edit(cx);
         if matches!(self.editing, Some(Editing::Code)) {
@@ -5579,12 +5624,13 @@ impl Workspace {
             .opacity(if enabled { 1.0 } else { 0.45 });
         if enabled {
             let action = std::sync::Arc::new(action);
-            element = element.cursor_pointer().on_click(cx.listener(
-                move |this, _: &ClickEvent, _, cx| {
+            element = element.cursor_pointer().on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
                     this.finish_inline_edit(cx);
                     action(this, cx);
-                },
-            ));
+                }),
+            );
         }
         element.child(label).into_any_element()
     }
@@ -6617,7 +6663,7 @@ impl Workspace {
                         Some(Icon::Play),
                         t.run_start,
                         true,
-                        !busy && !self.extracting,
+                        !busy && !self.extracting && self.environment_ready,
                         cx,
                         |this, cx| this.start_run(cx),
                     ))
@@ -6773,12 +6819,13 @@ impl Workspace {
         }
         if enabled {
             let action = std::sync::Arc::new(action);
-            element = element.cursor_pointer().on_click(cx.listener(
-                move |this, _: &ClickEvent, _, cx| {
+            element = element.cursor_pointer().on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
                     this.finish_inline_edit(cx);
                     action(this, cx);
-                },
-            ));
+                }),
+            );
         }
         element.child(label).into_any_element()
     }
@@ -7420,7 +7467,14 @@ impl Workspace {
             LanguageChoice::Russian => t.language_russian,
         };
         let runtime_label = runtimes::active_pytorch_runtime()
-            .map(|runtime| format!("PyTorch {}", runtime.manifest.version))
+            .map(|runtime| {
+                format!(
+                    "{} {} — {}",
+                    runtime.manifest.backend.label(),
+                    runtime.manifest.version,
+                    runtime.root.display()
+                )
+            })
             .unwrap_or_else(|| t.not_installed.to_string());
         let beta = self.settings.beta_onnx;
         let beta_switch = self.switch_control(
@@ -7630,6 +7684,557 @@ impl Workspace {
         cx.notify();
     }
 
+    fn open_setup(&mut self, cx: &mut Context<Self>) {
+        let hardware = provision::detect_hardware();
+        let (profiles, error) = match provision::lock() {
+            Ok(lock) => (provision::profiles(&hardware, &lock), None),
+            Err(error) => (Vec::new(), Some(error)),
+        };
+        let selected = profiles
+            .iter()
+            .position(|profile| profile.available)
+            .unwrap_or(0);
+        self.setup = Some(SetupState {
+            hardware,
+            profiles,
+            selected,
+            error,
+            job: None,
+        });
+        cx.notify();
+    }
+
+    fn setup_screen(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.t();
+        let lock = provision::lock().ok();
+        let Some(setup) = self.setup.as_ref() else {
+            return div().into_any_element();
+        };
+        let selected_gpu = setup
+            .hardware
+            .selected
+            .and_then(|index| setup.hardware.gpus.get(index));
+        let gpu_text = selected_gpu
+            .map(|gpu| gpu.name.clone())
+            .unwrap_or_else(|| t.setup_unavailable.to_string());
+        let driver_text = selected_gpu
+            .and_then(|gpu| gpu.driver.clone())
+            .unwrap_or_else(|| "—".to_string());
+        let memory_text = selected_gpu
+            .and_then(|gpu| gpu.memory_mb)
+            .map(|memory| format!("{} {}", memory, t.megabytes))
+            .unwrap_or_else(|| "—".to_string());
+        let selected_kind = setup
+            .profiles
+            .get(setup.selected)
+            .map(|profile| profile.kind)
+            .unwrap_or(provision::ProfileKind::Cuda);
+        let estimate = lock
+            .as_ref()
+            .map(|lock| provision::estimated_bytes(lock, selected_kind));
+        let free = downloads::free_space_for(&runtimes::runtimes_dir());
+        let profiles: Vec<(usize, String, bool, String, &'static str)> = setup
+            .profiles
+            .iter()
+            .enumerate()
+            .map(|(index, profile)| {
+                (
+                    index,
+                    if profile.kind == provision::ProfileKind::Cpu {
+                        t.setup_cpu_profile.to_string()
+                    } else {
+                        profile.display.clone()
+                    },
+                    profile.available,
+                    profile.reason.clone(),
+                    profile.reason_code,
+                )
+            })
+            .collect();
+        let selected = setup.selected;
+        let error = setup.error.clone();
+        let job = setup.job.as_ref().map(|job| {
+            let progress = job
+                .progress
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone();
+            (progress, Arc::clone(&job.cancel))
+        });
+        let mut profile_rows = Vec::new();
+        for (index, label, available, reason, reason_code) in profiles {
+            let reason = self.setup_profile_reason(reason_code, &reason);
+            let active = index == selected;
+            let recommended = index == 0 && available;
+            let marker = if active { "●" } else { "○" };
+            let mut row = div()
+                .id(SharedString::from(format!("setup-profile-{index}")))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .p(px(10.))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(rgb(if active {
+                    theme::PRIMARY
+                } else {
+                    theme::BORDER
+                }))
+                .bg(rgb(if active {
+                    theme::SURFACE_STRONG
+                } else {
+                    theme::SURFACE
+                }))
+                .opacity(if available { 1.0 } else { 0.55 })
+                .child(
+                    div()
+                        .text_color(rgb(if active { theme::PRIMARY } else { theme::MUTED }))
+                        .child(marker),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .gap(px(2.))
+                        .child(div().text_sm().child(label))
+                        .when(!reason.is_empty(), |this| {
+                            this.child(div().text_xs().text_color(rgb(theme::MUTED)).child(reason))
+                        }),
+                )
+                .when(recommended, |this| {
+                    this.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::SUCCESS))
+                            .child(t.setup_recommended),
+                    )
+                })
+                .when(!available, |this| {
+                    this.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::MUTED))
+                            .child(t.setup_unavailable),
+                    )
+                });
+            if available {
+                row = row.cursor_pointer().on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| this.select_setup_profile(index, cx),
+                ));
+            }
+            profile_rows.push(row.into_any_element());
+        }
+        let languages = [
+            (LanguageChoice::System, t.language_system),
+            (LanguageChoice::English, t.language_english),
+            (LanguageChoice::Russian, t.language_russian),
+        ]
+        .into_iter()
+        .map(|(choice, label)| {
+            let active = self.settings.language == choice;
+            div()
+                .id(SharedString::from(format!("setup-language-{choice:?}")))
+                .px(px(10.))
+                .py(px(5.))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(rgb(if active {
+                    theme::PRIMARY
+                } else {
+                    theme::BORDER
+                }))
+                .bg(rgb(theme::FIELD))
+                .text_xs()
+                .cursor_pointer()
+                .child(label)
+                .on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| this.set_language(choice, cx)),
+                )
+                .into_any_element()
+        })
+        .collect::<Vec<_>>();
+        let selected_available = self
+            .setup
+            .as_ref()
+            .and_then(|setup| setup.profiles.get(setup.selected))
+            .is_some_and(|profile| profile.available);
+        let mut action = div().flex().items_center().gap(px(8.));
+        if let Some((progress, cancel)) = job {
+            let fraction = progress
+                .total
+                .filter(|total| *total > 0)
+                .map(|total| (progress.downloaded as f32 / total as f32).clamp(0.0, 1.0))
+                .unwrap_or(0.35);
+            action = action
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme::MUTED))
+                                .child(self.setup_step_text(&t, &progress)),
+                        )
+                        .child(
+                            div()
+                                .h(px(6.))
+                                .w_full()
+                                .rounded_full()
+                                .bg(rgb(theme::SUNKEN))
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(fraction))
+                                        .rounded_full()
+                                        .bg(rgb(theme::PRIMARY)),
+                                ),
+                        ),
+                )
+                .child(
+                    self.text_button(t.setup_cancel, false, true, cx, move |this, cx| {
+                        cancel.store(true, Ordering::Relaxed);
+                        this.notice = Some(this.t().setup_cancel.to_string());
+                        cx.notify();
+                    }),
+                );
+        } else {
+            action = action.child(self.text_button(
+                if error.is_some() {
+                    t.setup_retry
+                } else {
+                    t.setup_install
+                },
+                true,
+                selected_available && lock.is_some(),
+                cx,
+                |this, cx| this.start_setup(cx),
+            ));
+        }
+        let mut body = div()
+            .id("setup-screen")
+            .occlude()
+            .size_full()
+            .bg(rgb(theme::BG))
+            .text_color(rgb(theme::TEXT))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .p(px(32.))
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(720.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.))
+                    .p(px(24.))
+                    .rounded(px(18.))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER))
+                    .bg(rgb(theme::SURFACE))
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .justify_between()
+                            .gap(px(16.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .text_xl()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(t.setup_title),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(rgb(theme::MUTED))
+                                            .child(t.setup_intro),
+                                    ),
+                            ),
+                    )
+                    .child(div().h(px(1.)).bg(rgb(theme::BORDER)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme::MUTED))
+                                    .child(t.setup_language),
+                            )
+                            .children(languages),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme::MUTED))
+                                    .child(t.setup_detected),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(16.))
+                                    .child(format!(
+                                        "{}: {} / {}",
+                                        t.setup_os,
+                                        self.setup
+                                            .as_ref()
+                                            .map(|setup| setup.hardware.os.as_str())
+                                            .unwrap_or("—"),
+                                        self.setup
+                                            .as_ref()
+                                            .map(|setup| setup.hardware.arch.as_str())
+                                            .unwrap_or("—")
+                                    ))
+                                    .child(format!("{}: {}", t.setup_gpu, gpu_text))
+                                    .child(format!("{}: {}", t.setup_driver, driver_text))
+                                    .child(format!("{}: {}", t.setup_memory, memory_text)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(self.field_label(t.setup_profile))
+                            .children(profile_rows),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .child(div().text_xs().text_color(rgb(theme::MUTED)).child(format!(
+                                    "{}: {} {} · {}: {} {} · {}: {}",
+                                    t.setup_size,
+                                    estimate
+                                        .map(|bytes| (bytes / 1_000_000).to_string())
+                                        .unwrap_or_else(|| "—".to_string()),
+                                    t.megabytes,
+                                    t.setup_free,
+                                    free.map(|bytes| (bytes / 1_000_000).to_string())
+                                        .unwrap_or_else(|| "—".to_string()),
+                                    t.megabytes,
+                                    t.setup_models_label,
+                                    provision::stock_models().len()
+                                ))),
+                    )
+                    .child(action)
+                    .child(
+                        self.text_button(t.setup_continue, false, true, cx, |this, cx| {
+                            this.setup = None;
+                            cx.notify();
+                        }),
+                    ),
+            );
+        if let Some(error) = error {
+            body = body.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::DANGER))
+                    .child(format!("{} {error}", t.setup_failed)),
+            );
+        }
+        if let Some(note) = self
+            .setup
+            .as_ref()
+            .and_then(|setup| setup.hardware.detection_note.clone())
+        {
+            body = body.child(div().text_xs().text_color(rgb(theme::MUTED)).child(note));
+        }
+        body.into_any_element()
+    }
+
+    fn setup_step_text(&self, t: &Strings, progress: &provision::ProvisionProgress) -> String {
+        match progress.step {
+            provision::SetupStep::Idle => t.setup_installing.to_string(),
+            provision::SetupStep::Downloading => {
+                format!("{}: {}", t.setup_step_downloading, progress.detail)
+            }
+            provision::SetupStep::Extracting => {
+                format!("{}: {}", t.setup_step_extracting, progress.detail)
+            }
+            provision::SetupStep::Model | provision::SetupStep::Smoke => {
+                let label = if progress.step == provision::SetupStep::Model {
+                    t.setup_step_model
+                } else {
+                    t.setup_step_smoke
+                };
+                match progress.index {
+                    Some((index, count)) => {
+                        format!("{label} {index}/{count}: {}", progress.detail)
+                    }
+                    None => format!("{label}: {}", progress.detail),
+                }
+            }
+            provision::SetupStep::Ready => t.setup_ready.to_string(),
+        }
+    }
+
+    fn setup_profile_reason(&self, code: &str, detail: &str) -> String {
+        let t = self.t();
+        match code {
+            "unsupported_os" => t.setup_unsupported_os.to_string(),
+            "no_nvidia" => t.setup_no_nvidia.to_string(),
+            "driver_unknown" => t.setup_driver_unknown.to_string(),
+            "driver_old" => format!("{} ({detail})", t.setup_driver_old),
+            "cpu_unverified" => t.setup_cpu_unverified.to_string(),
+            "amd_unverified" => t.setup_amd_unverified.to_string(),
+            "apple_unverified" => t.setup_apple_unverified.to_string(),
+            _ => detail.to_string(),
+        }
+    }
+
+    fn select_setup_profile(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(setup) = &mut self.setup {
+            if setup
+                .profiles
+                .get(index)
+                .is_some_and(|profile| profile.available)
+            {
+                setup.selected = index;
+                setup.error = None;
+            }
+        }
+        cx.notify();
+    }
+
+    fn start_setup(&mut self, cx: &mut Context<Self>) {
+        let Some(setup) = &self.setup else {
+            return;
+        };
+        if setup.job.is_some() {
+            return;
+        }
+        let Some(profile) = setup.profiles.get(setup.selected).cloned() else {
+            return;
+        };
+        let lock = match provision::lock() {
+            Ok(lock) => lock,
+            Err(error) => {
+                if let Some(setup) = &mut self.setup {
+                    setup.error = Some(error);
+                }
+                cx.notify();
+                return;
+            }
+        };
+        let progress = Arc::new(Mutex::new(provision::ProvisionProgress {
+            step: provision::SetupStep::Idle,
+            detail: String::new(),
+            index: None,
+            downloaded: 0,
+            total: None,
+        }));
+        let result = Arc::new(Mutex::new(None));
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Some(setup) = &mut self.setup {
+            setup.error = None;
+            setup.job = Some(SetupJob {
+                progress: Arc::clone(&progress),
+                result: Arc::clone(&result),
+                cancel: Arc::clone(&cancel),
+            });
+        }
+        std::thread::Builder::new()
+            .name("mangascale-setup".to_string())
+            .spawn(move || {
+                let outcome = provision::install(&profile, &lock, &cancel, |update| {
+                    if let Ok(mut state) = progress.lock() {
+                        *state = update;
+                    }
+                });
+                if let Ok(mut slot) = result.lock() {
+                    *slot = Some(outcome);
+                }
+            })
+            .expect("setup worker");
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let Ok(active) = this.update(cx, |workspace, cx| {
+                    workspace.poll_setup();
+                    cx.notify();
+                    workspace
+                        .setup
+                        .as_ref()
+                        .is_some_and(|setup| setup.job.is_some())
+                }) else {
+                    break;
+                };
+                if !active {
+                    break;
+                }
+            }
+        });
+        self.setup_poll = Some(task);
+        cx.notify();
+    }
+
+    fn poll_setup(&mut self) {
+        let Some(result) = self
+            .setup
+            .as_ref()
+            .and_then(|setup| setup.job.as_ref())
+            .and_then(|job| {
+                job.result
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .take()
+            })
+        else {
+            return;
+        };
+        if let Some(setup) = &mut self.setup {
+            setup.job = None;
+        }
+        match result {
+            Ok(()) => {
+                self.setup = None;
+                self.environment_ready = true;
+                self.models = inference::scan_models(&self.models_dir);
+                self.notice = Some(self.t().setup_ready.to_string());
+                self.panel = PanelTab::Downloads;
+            }
+            Err(error) => {
+                let error = if error == "cancelled" {
+                    self.t().download_cancelled.to_string()
+                } else {
+                    error
+                };
+                if let Some(setup) = &mut self.setup {
+                    setup.error = Some(error);
+                }
+            }
+        }
+    }
+
     fn downloads_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.t();
         let mut runtimes_rows = Vec::new();
@@ -7637,7 +8242,11 @@ impl Workspace {
             if package.beta && !self.settings.beta_onnx {
                 continue;
             }
-            let installed = runtimes::installed_runtime(package.id).is_some();
+            let installed = if package.backend == runtimes::RuntimeBackend::Pytorch {
+                runtimes::active_pytorch_runtime().is_some()
+            } else {
+                runtimes::installed_runtime(package.id).is_some()
+            };
             let busy = self.asset_job.is_some();
             let action = if installed {
                 div()
@@ -7645,6 +8254,10 @@ impl Workspace {
                     .text_color(rgb(theme::SUCCESS))
                     .child(t.installed)
                     .into_any_element()
+            } else if package.backend == runtimes::RuntimeBackend::Pytorch {
+                self.asset_button(t.setup_install, true, !busy, cx, |this, cx| {
+                    this.open_setup(cx)
+                })
             } else {
                 self.asset_button(t.install, true, !busy, cx, {
                     let package = package.clone();
@@ -7675,15 +8288,31 @@ impl Workspace {
                             )
                             .child(action),
                     )
-                    .child(div().text_xs().text_color(rgb(theme::MUTED)).child(format!(
-                        "{} · {} · {} MB download · {} MB installed · {} · {}",
-                        package.version,
-                        package.platform,
-                        package.size / 1_000_000,
-                        package.installed_size / 1_000_000,
-                        package.accelerator,
-                        package.license
-                    )))
+                    .child(div().text_xs().text_color(rgb(theme::MUTED)).child(
+                        if package.backend == runtimes::RuntimeBackend::Pytorch {
+                            format!(
+                                "{} · {} · {} · {}",
+                                package.version,
+                                package.platform,
+                                package.accelerator,
+                                package.license
+                            )
+                        } else {
+                            format!(
+                                "{} · {} · {} · {} · {} · {}",
+                                package.version,
+                                package.platform,
+                                t.size_download
+                                    .replace("{}", &(package.size / 1_000_000).to_string()),
+                                t.size_installed.replace(
+                                    "{}",
+                                    &(package.installed_size / 1_000_000).to_string()
+                                ),
+                                package.accelerator,
+                                package.license
+                            )
+                        },
+                    ))
                     .into_any_element(),
             );
         }
@@ -7724,9 +8353,10 @@ impl Workspace {
                             .min_w(px(0.))
                             .child(div().text_sm().child(package.display))
                             .child(div().text_xs().text_color(rgb(theme::MUTED)).child(format!(
-                                "{} · {} MB · {}",
+                                "{} · {} {} · {}",
                                 package.source,
                                 package.size / 1_000_000,
+                                t.megabytes,
                                 package.license
                             )))
                             .child(
@@ -7753,11 +8383,12 @@ impl Workspace {
                 .unwrap_or(0.0);
             let detail = match progress.total {
                 Some(total) if total > 0 => format!(
-                    "{} / {} MB",
+                    "{} / {} {}",
                     progress.downloaded / 1_000_000,
-                    total / 1_000_000
+                    total / 1_000_000,
+                    t.megabytes
                 ),
-                _ => format!("{} MB", progress.downloaded / 1_000_000),
+                _ => format!("{} {}", progress.downloaded / 1_000_000, t.megabytes),
             };
             (job.label.clone(), fraction, detail, Arc::clone(&job.cancel))
         });
@@ -7773,13 +8404,6 @@ impl Workspace {
             )
             .child(self.field_label(t.runtimes_section))
             .children(runtimes_rows)
-            .child(self.asset_button(
-                t.import_runtime,
-                false,
-                self.asset_job.is_none(),
-                cx,
-                |this, cx| this.import_runtime_file(cx),
-            ))
             .child(self.field_label(t.models_section))
             .child(self.asset_button(
                 t.import_model,
@@ -7886,7 +8510,7 @@ impl Workspace {
             if updates::is_newer(&release.tag_name, updates::current_version()) {
                 let asset = updates::latest_update(&release);
                 let size = asset
-                    .map(|asset| format!(" · {} MB", asset.size / 1_000_000))
+                    .map(|asset| format!(" · {} {}", asset.size / 1_000_000, t.megabytes))
                     .unwrap_or_default();
                 body = body
                     .child(
@@ -7975,19 +8599,6 @@ impl Workspace {
         self.text_button(label, primary, enabled, cx, action)
     }
 
-    fn import_runtime_file(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = super::pick_runtime_archive(self.t().import_runtime) else {
-            return;
-        };
-        let Some(package) = runtimes::runtime_packages()
-            .into_iter()
-            .find(|package| package.backend == runtimes::RuntimeBackend::Pytorch)
-        else {
-            return;
-        };
-        self.start_asset(AssetKind::RuntimeArchive(package, path), cx);
-    }
-
     fn import_model_file(&mut self, cx: &mut Context<Self>) {
         let Some(path) = super::pick_model_file(self.t().pick_model) else {
             return;
@@ -8063,10 +8674,6 @@ impl Workspace {
                         .and_then(|archive| downloads::install_runtime_archive(&archive, package))
                         .map(|path| path.display().to_string())
                     }
-                    AssetKind::RuntimeArchive(package, archive) => {
-                        downloads::install_runtime_archive(archive, package)
-                            .map(|path| path.display().to_string())
-                    }
                     AssetKind::Model(package) => {
                         downloads::download_model(package, &cancel, |progress| {
                             update_progress(progress.downloaded, progress.total)
@@ -8128,7 +8735,7 @@ impl Workspace {
         match result {
             Ok(detail) => {
                 match &kind {
-                    AssetKind::Runtime(_) | AssetKind::RuntimeArchive(..) => {
+                    AssetKind::Runtime(_) => {
                         self.notice = Some(format!("{}: {}", self.t().installed, detail));
                     }
                     AssetKind::Model(_) => {
@@ -8140,6 +8747,7 @@ impl Workspace {
                         self.notice = Some(self.t().restart_to_apply.to_string());
                     }
                 }
+                self.environment_ready = !provision::setup_required();
                 self.asset_error = None;
                 self.asset_retry = None;
             }
@@ -8277,6 +8885,9 @@ impl gpui::Focusable for Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.setup.is_some() {
+            return self.setup_screen(cx).into_any_element();
+        }
         if self.panel != self.panel_last_rendered {
             self.panel_outgoing = Some(self.panel_last_rendered);
             self.panel_last_rendered = self.panel;
@@ -8388,6 +8999,7 @@ impl Render for Workspace {
                         .child(error),
                 )
             })
+            .into_any_element()
     }
 }
 

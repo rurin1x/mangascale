@@ -243,6 +243,10 @@ fn free_space(_path: &Path) -> Option<u64> {
     None
 }
 
+pub fn free_space_for(path: &Path) -> Option<u64> {
+    free_space(path)
+}
+
 pub fn download_runtime(
     package: &RuntimePackage,
     cancel: &AtomicBool,
@@ -537,7 +541,7 @@ mod tests {
         for (name, bytes) in [
             (
                 "runtime.json",
-                b"{\"id\":\"pytorch-cu118-win64-2.7.1\",\"version\":\"test\",\"backend\":\"pytorch\",\"python\":\"python/python.exe\",\"worker\":\"worker/w.py\"}".as_slice(),
+                b"{\"id\":\"pytorch-cu130-win64-2.9.1\",\"version\":\"test\",\"backend\":\"pytorch\",\"python\":\"python/python.exe\",\"worker\":\"worker/w.py\"}".as_slice(),
             ),
             ("python/python.exe", b"python".as_slice()),
             ("worker/w.py", b"worker".as_slice()),

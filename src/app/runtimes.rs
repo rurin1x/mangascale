@@ -12,9 +12,7 @@ use super::settings;
 
 pub const UPDATES_REPOSITORY: &str = "rurin1x/mangascale";
 pub const UPDATES_API: &str = "https://api.github.com/repos/rurin1x/mangascale/releases/latest";
-pub const RUNTIME_RELEASE_TAG: &str = "pytorch-runtime-2.7.1-cu118";
-pub const MODEL_RELEASE_TAG: &str = "models-v1";
-pub const PYTORCH_RUNTIME_ID: &str = "pytorch-cu118-win64-2.7.1";
+pub const PYTORCH_RUNTIME_ID: &str = "pytorch-cu130-win64-2.9.1";
 pub const ONNX_RUNTIME_ID: &str = "onnxruntime-cu12-win64-1.23.2";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,15 +77,16 @@ pub fn runtime_packages() -> Vec<RuntimePackage> {
         RuntimePackage {
             id: PYTORCH_RUNTIME_ID,
             display: "PyTorch CUDA",
-            version: "2.7.1 / CUDA 11.8",
+            version: "2.9.1 / CUDA 13.0",
             backend: RuntimeBackend::Pytorch,
             platform: "Windows x64",
             accelerator: "NVIDIA CUDA",
-            url: "https://github.com/rurin1x/mangascale/releases/download/pytorch-runtime-2.7.1-cu118/runtime-pytorch-2.7.1-cu118-win64.zip",
-            // Filled by scripts/build-runtime.py and verified by install.
-            sha256: "5ff409de545f2aa5ceba9bb3fe9958e08ec244dae07a8e64b29d6d1b08a3635b",
-            size: 2_787_483_932,
-            installed_size: 4_600_000_000,
+            // Status metadata only: first-run setup assembles this runtime
+            // from assets/provision-lock.json instead of a monolithic ZIP.
+            url: "",
+            sha256: "",
+            size: 0,
+            installed_size: 2_800_000_000,
             license: "BSD-3-Clause and component licenses",
             beta: false,
         },
@@ -151,6 +150,21 @@ pub fn model_packages() -> Vec<ModelPackage> {
             license: "Upstream model terms",
             source: "DWT-MoESR v2",
             origin: "https://bucket.yor.ovh/torch_models/4x_dwtp_ds_moesr_v2.tar.xz",
+            archive: true,
+            beta: false,
+        },
+        ModelPackage {
+            id: "4x_MangaScale_v1_mosr",
+            display: "MangaScale v1 MoSR 4x",
+            runtime: PYTORCH_RUNTIME_ID,
+            backend: RuntimeBackend::Pytorch,
+            filename: "4x_MangaScale_v1_mosr.pth",
+            url: "https://bucket.yor.ovh/torch_models/4x_MangaScale_v1_mosr.tar.xz",
+            sha256: "f2f341c0211dcf177e3c6a8179cc3f5ff58ac7f63fe82e11aaa8fd4ecd6dc959",
+            size: 15_857_468,
+            license: "Upstream model terms",
+            source: "MangaScale v1 MoSR",
+            origin: "https://bucket.yor.ovh/torch_models/4x_MangaScale_v1_mosr.tar.xz",
             archive: true,
             beta: false,
         },
@@ -270,31 +284,69 @@ impl InstalledRuntime {
 }
 
 pub fn runtimes_dir() -> PathBuf {
-    settings::config_dir().join("runtimes")
+    portable_runtime_dir().unwrap_or_else(|| settings::config_dir().join("runtimes"))
+}
+
+/// A writable portable copy keeps the assembled environment next to the
+/// executable. Installed read-only locations fall back to the user data
+/// directory. Explicit config overrides used by development stay separate.
+pub fn portable_runtime_dir() -> Option<PathBuf> {
+    if std::env::var_os("MANGASCALE_CONFIG_DIR").is_some() {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    let directory = exe.parent()?.join("runtime");
+    if std::fs::create_dir_all(&directory).is_err() {
+        return None;
+    }
+    let probe = directory.join(".write-probe");
+    match std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(probe);
+            Some(directory)
+        }
+        Err(_) => None,
+    }
+}
+
+pub fn runtime_search_dirs() -> Vec<PathBuf> {
+    let configured = settings::config_dir().join("runtimes");
+    let portable = portable_runtime_dir();
+    let mut dirs = Vec::new();
+    if let Some(portable) = portable {
+        dirs.push(portable);
+    }
+    if !dirs.contains(&configured) {
+        dirs.push(configured);
+    }
+    dirs
 }
 
 pub fn runtime_dir(id: &str) -> PathBuf {
     runtimes_dir().join(id)
 }
 
-pub fn active_pytorch_runtime() -> Option<InstalledRuntime> {
-    let mut candidates: Vec<PathBuf> = std::fs::read_dir(runtimes_dir())
-        .ok()?
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
-        .filter(|path| {
-            !path
-                .file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with('.'))
-        })
-        .collect();
+fn runtime_candidates() -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for root in runtime_search_dirs() {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            continue;
+        };
+        candidates.extend(entries.flatten().map(|entry| entry.path()).filter(|path| {
+            path.is_dir()
+                && !path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with('.'))
+        }));
+    }
     candidates.sort();
     candidates.reverse();
-    candidates.into_iter().find_map(|root| {
-        let runtime = read_manifest(&root)?;
-        (runtime.manifest.backend == RuntimeBackend::Pytorch).then_some(runtime)
-    })
+    candidates
 }
 
 /// The checkout can opt into an external development worker. User installs
@@ -308,26 +360,22 @@ pub fn reference_available() -> bool {
     matches!((worker, model), (Some(worker), Some(model)) if worker.is_file() && model.is_file())
 }
 
+pub fn active_pytorch_runtime() -> Option<InstalledRuntime> {
+    runtime_candidates().into_iter().find_map(|root| {
+        let runtime = read_manifest(&root)?;
+        (runtime.manifest.backend == RuntimeBackend::Pytorch).then_some(runtime)
+    })
+}
+
 pub fn installed_runtime(id: &str) -> Option<InstalledRuntime> {
-    let runtime = read_manifest(&runtime_dir(id))?;
-    (runtime.manifest.id == id).then_some(runtime)
+    runtime_search_dirs().into_iter().find_map(|root| {
+        let runtime = read_manifest(&root.join(id))?;
+        (runtime.manifest.id == id).then_some(runtime)
+    })
 }
 
 pub fn active_onnx_runtime() -> Option<InstalledRuntime> {
-    let mut candidates: Vec<PathBuf> = std::fs::read_dir(runtimes_dir())
-        .ok()?
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
-        .filter(|path| {
-            !path
-                .file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with('.'))
-        })
-        .collect();
-    candidates.sort();
-    candidates.reverse();
-    candidates.into_iter().find_map(|root| {
+    runtime_candidates().into_iter().find_map(|root| {
         let runtime = read_manifest(&root)?;
         (runtime.manifest.backend == RuntimeBackend::Onnx).then_some(runtime)
     })

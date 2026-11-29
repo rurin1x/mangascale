@@ -379,12 +379,9 @@ impl Upscaler {
             if engine == EngineChoice::PyTorchCuda || torch_checkpoint {
                 return Err(OpenError::Session {
                     device,
-                    detail: if device == DeviceChoice::Cpu {
-                        "PyTorch models require NVIDIA CUDA in this build.".to_string()
-                    } else {
+                    detail:
                         "the managed PyTorch runtime is not installed. Open Downloads and install it."
-                            .to_string()
-                    },
+                            .to_string(),
                 });
             }
         }

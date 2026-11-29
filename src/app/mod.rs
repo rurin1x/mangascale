@@ -5,6 +5,7 @@ pub mod batch;
 pub mod downloads;
 pub mod plugins;
 pub mod presets;
+pub mod provision;
 pub mod runtimes;
 pub mod settings;
 pub mod updates;

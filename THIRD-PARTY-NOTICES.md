@@ -33,12 +33,31 @@ SOFTWARE.
 
 ## NVIDIA CUDA and cuDNN
 
-The NVIDIA runtime libraries in the optional NVIDIA package are redistributable
-files from CUDA 12.9 and cuDNN 9.28.1. They remain subject to the NVIDIA
-Software License Agreement and the cuDNN SLA that accompany those distributions;
-this repository does not relicense them. MangaScale's preview packages are built
-locally and are not published. Anyone redistributing them must include the
-applicable NVIDIA license texts and comply with those terms.
+The provisioned PyTorch wheel contains NVIDIA CUDA 13.0 runtime libraries and
+cuDNN. They remain subject to the NVIDIA Software License Agreement and the
+cuDNN SLA that accompany those distributions; this repository does not
+relicense them. The component lock pins the official PyTorch wheel and its
+SHA-256. Anyone packaging those components must include the applicable NVIDIA
+license texts and comply with those terms.
+
+## Provisioned Python components
+
+The first-run installer downloads these separately licensed components. Their
+license files are preserved inside the assembled runtime.
+
+- Python 3.12.9 embeddable, Python Software Foundation License.
+- PyTorch 2.9.1+cu130, BSD-3-Clause.
+- NumPy 2.5.5, BSD-3-Clause.
+- typing_extensions 4.16.0, Python Software Foundation License.
+- opencv-python-headless 5.1.0.95, Apache-2.0.
+- resr 1.1.0, MIT.
+- resselt 1.4.1, MIT.
+- pepeline 1.4.0, MIT.
+- einops 0.8.2, MIT.
+- safetensors 0.5.3, Apache-2.0.
+
+No Python, PyTorch or other runtime component is included in the base package;
+the exact URLs, sizes and SHA-256 values are in `assets/provision-lock.json`.
 
 
 ## ReLine
