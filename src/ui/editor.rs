@@ -15,8 +15,8 @@ use gpui::prelude::*;
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Application, Bounds, ClickEvent, ClipboardItem,
     Context, CursorStyle, FocusHandle, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ObjectFit, Point, Render, SharedString, Task, Window,
-    WindowBounds, WindowOptions, actions, div, img, px, rgb, size,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, Point, Render, ScrollDelta, ScrollWheelEvent,
+    SharedString, Task, Window, WindowBounds, WindowOptions, actions, div, img, px, rgb, size,
 };
 use image::{Frame as ImageFrame, RgbaImage};
 
@@ -334,6 +334,8 @@ struct Workspace {
     result: Option<ResultView>,
     source_preview: Option<(Arc<gpui::RenderImage>, u32, u32)>,
     preview_zoom: f32,
+    preview_pan: (f32, f32),
+    preview_drag: Option<(f32, f32, f32, f32)>,
     preview_before: bool,
     plugin_pending: bool,
     notice: Option<String>,
@@ -411,6 +413,8 @@ impl Workspace {
             result: None,
             source_preview: None,
             preview_zoom: 1.0,
+            preview_pan: (0.0, 0.0),
+            preview_drag: None,
             preview_before: false,
             plugin_pending: false,
             notice: None,
@@ -1199,6 +1203,17 @@ impl Workspace {
         }
     }
 
+    fn choose_psd_source(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(path) = super::pick_folder_dialog(self.t().field_psd_source) {
+            if let Some(node) = self.nodes.iter_mut().find(|node| node.id == id)
+                && let EditorNode::Writer { psd: Some(psd), .. } = &mut node.node
+            {
+                psd.source_path = path.display().to_string();
+            }
+            cx.notify();
+        }
+    }
+
     fn choose_output(&mut self, cx: &mut Context<Self>) {
         if let Some(path) = super::pick_folder_dialog(self.t().pick_output) {
             self.output = Some(path);
@@ -1385,6 +1400,7 @@ impl Workspace {
                 _ => None,
             })
             .unwrap_or(false);
+        self.run_log.clear();
         let unarchive = self.nodes.iter().any(|node| {
             matches!(
                 &node.node,
@@ -1438,7 +1454,6 @@ impl Workspace {
             self.load_source_preview(&first);
         }
         self.runtime = inference::runtime_status();
-        self.run_log.clear();
         let model_path = match resolve_model(&model, &self.models_dir) {
             Some(path) => path,
             None => {
@@ -3281,12 +3296,25 @@ impl Workspace {
                             .flex_col()
                             .gap(px(4.))
                             .child(self.field_label(t.field_psd_source))
-                            .child(self.editable_row(
-                                t.source_folder,
-                                psd.source_path.clone(),
-                                Editing::PsdSource(id),
-                                cx,
-                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_end()
+                                    .gap(px(4.))
+                                    .child(div().flex_1().min_w(px(0.)).child(self.editable_row(
+                                        t.source_folder,
+                                        psd.source_path.clone(),
+                                        Editing::PsdSource(id),
+                                        cx,
+                                    )))
+                                    .child(div().w(px(64.)).h(px(50.)).child(self.text_button(
+                                        t.browse,
+                                        false,
+                                        true,
+                                        cx,
+                                        move |this, cx| this.choose_psd_source(id, cx),
+                                    ))),
+                            )
                             .into_any_element(),
                     );
                     if psd.enabled {
@@ -4264,6 +4292,7 @@ impl Workspace {
                 button(format!("{:.0}%", zoom * 100.0), "zoom-value").on_click(cx.listener(
                     |this, _: &ClickEvent, _, cx| {
                         this.preview_zoom = 1.0;
+                        this.preview_pan = (0.0, 0.0);
                         cx.notify();
                     },
                 )),
@@ -4348,16 +4377,75 @@ impl Workspace {
                     )
                     .child(
                         div()
+                            .id("result-preview")
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .w_full()
                             .h(px(260.))
                             .overflow_hidden()
                             .rounded_md()
                             .bg(rgb(theme::SUNKEN))
+                            .cursor(if self.preview_zoom > 1.0 {
+                                CursorStyle::OpenHand
+                            } else {
+                                CursorStyle::Arrow
+                            })
+                            .on_scroll_wheel(cx.listener(
+                                |this, event: &ScrollWheelEvent, _, cx| {
+                                    let delta = match event.delta {
+                                        ScrollDelta::Pixels(delta) => f32::from(delta.y),
+                                        ScrollDelta::Lines(delta) => delta.y * 24.0,
+                                    };
+                                    let next = (this.preview_zoom * (1.0 + delta * 0.0025))
+                                        .clamp(0.25, 8.0);
+                                    if (next - this.preview_zoom).abs() > 0.001 {
+                                        this.preview_zoom = next;
+                                        if (next - 1.0).abs() < 0.001 {
+                                            this.preview_pan = (0.0, 0.0);
+                                        }
+                                        cx.notify();
+                                    }
+                                },
+                            ))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, event: &MouseDownEvent, _, _| {
+                                    if this.preview_zoom > 1.0 {
+                                        this.preview_drag = Some((
+                                            f32::from(event.position.x),
+                                            f32::from(event.position.y),
+                                            this.preview_pan.0,
+                                            this.preview_pan.1,
+                                        ));
+                                    }
+                                }),
+                            )
+                            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                                if let Some((start_x, start_y, pan_x, pan_y)) = this.preview_drag
+                                    && event.dragging()
+                                {
+                                    this.preview_pan = (
+                                        pan_x + f32::from(event.position.x) - start_x,
+                                        pan_y + f32::from(event.position.y) - start_y,
+                                    );
+                                    cx.notify();
+                                }
+                            }))
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, _| this.preview_drag = None),
+                            )
                             .child(
                                 img(shown)
                                     .object_fit(ObjectFit::Contain)
+                                    .flex_shrink_0()
                                     .w(px(self.right_width * self.preview_zoom))
-                                    .h(px(260. * self.preview_zoom)),
+                                    .h(px(260. * self.preview_zoom))
+                                    .relative()
+                                    .left(px(self.preview_pan.0))
+                                    .top(px(self.preview_pan.1)),
                             ),
                     )
                     .child(div().text_xs().text_color(rgb(theme::MUTED)).child(format!(
