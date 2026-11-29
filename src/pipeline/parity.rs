@@ -321,7 +321,7 @@ impl StockPreset {
             ],
             Self::ColorHeavy => vec![
                 reader("rgb"),
-                upscale("4x_IllustrationJaNai_V3detail_DAT2_28k_bf16", "BF16", 600),
+                upscale("4x_IllustrationJaNai_V3detail_DAT2_28k_bf16", "F32", 600),
                 level(),
                 resize(ResizeFilter::Icatmullrom),
                 writer(),
@@ -788,6 +788,7 @@ pub fn run(
         match &item.node {
             EditorNode::Reader { .. } => {}
             EditorNode::Upscale {
+                model,
                 tiler,
                 exact_tiler_size,
                 dtype,
@@ -798,6 +799,18 @@ pub fn run(
                         node: item.id,
                         field: "dtype",
                         value: dtype.clone(),
+                    }]));
+                }
+                // The local DAT ONNX export keeps 64x64 window constants even
+                // though its input axes are dynamic. Fail clearly instead of
+                // letting ONNX Runtime throw a reshape error.
+                if matches!(model, ModelRef::Named(name) if name.contains("IllustrationJaNai_V3detail_DAT2"))
+                    && (frame.width > 64 || frame.height > 64)
+                {
+                    return Err(RunError::Invalid(vec![super::Issue::UnsupportedOption {
+                        node: item.id,
+                        field: "model",
+                        value: "DAT export supports only 64x64 input".to_string(),
                     }]));
                 }
                 progress(super::Progress::Stage(super::Stage::Upscale));
@@ -1160,7 +1173,7 @@ mod tests {
         let heavy = StockPreset::ColorHeavy.nodes();
         assert!(matches!(
             &heavy[1].node,
-            EditorNode::Upscale { dtype, exact_tiler_size: 600, .. } if dtype == "BF16"
+            EditorNode::Upscale { dtype, exact_tiler_size: 600, .. } if dtype == "F32"
         ));
         let default = StockPreset::Default.nodes();
         assert!(matches!(
