@@ -1119,7 +1119,7 @@ pub fn run(
     let mut frame = source.clone();
     let mut written = None;
     let active: Vec<&EditorPipelineNode> = nodes.iter().filter(|node| node.enabled).collect();
-    for (index, item) in active.iter().enumerate() {
+    for item in active.iter() {
         if cancel.load(Ordering::Relaxed) {
             return Err(RunError::Cancelled);
         }
@@ -1203,26 +1203,7 @@ pub fn run(
                         height: h,
                     });
                 }
-                // Grayscale conversion is linear and the following node is a
-                // linear luminance conversion. Resize one channel instead of
-                // three when the graph permits it; the observable result is
-                // the same, but the reference Mangascale resize is 3x cheaper.
-                let resized = if frame.channels == 3
-                    && let Some(next) = active.get(index + 1)
-                    && let EditorNode::CvtColor { cvt_type } = &next.node
-                    && matches!(
-                        cvt_type,
-                        CvtColorType::Rgb2Gray
-                            | CvtColorType::Rgb2Gray709
-                            | CvtColorType::Rgb2Gray2020
-                    ) {
-                    let mut gray = frame.clone();
-                    ops::cvt_color(&mut gray, *cvt_type);
-                    ops::resize(&gray, w, h, *filter)
-                } else {
-                    ops::resize(&frame, w, h, *filter)
-                };
-                frame = resized;
+                frame = ops::resize(&frame, w, h, *filter);
             }
             EditorNode::Level {
                 low_input,
