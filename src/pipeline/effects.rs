@@ -333,7 +333,9 @@ pub fn screentone(frame: &mut Frame, options: &ScreentoneOptions) {
             for channel in 0..3 {
                 let plane: Vec<f32> = rgb
                     .data
-                    .chunks_exact(3)
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
                     .map(|pixel| pixel[channel])
                     .collect();
                 channels.push(screentone_plane(
@@ -353,17 +355,27 @@ pub fn screentone(frame: &mut Frame, options: &ScreentoneOptions) {
         "hsv" => {
             let rgb = to_rgb(frame);
             let mut data = Vec::with_capacity(rgb.pixel_count() * 3);
-            for pixel in rgb.data.chunks_exact(3) {
+            for pixel in rgb.data.as_chunks::<3>().0 {
                 data.extend(rgb_to_hsv(pixel[0], pixel[1], pixel[2]));
             }
-            let value: Vec<f32> = data.chunks_exact(3).map(|pixel| pixel[2]).collect();
+            let value: Vec<f32> = data
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|pixel| pixel[2])
+                .collect();
             let halftoned =
                 screentone_plane(&value, rgb.width, rgb.height, options, 0, scale, true);
-            for (pixel, value) in data.chunks_exact_mut(3).zip(halftoned.data.iter().copied()) {
+            for (pixel, value) in data
+                .as_chunks_mut::<3>()
+                .0
+                .iter_mut()
+                .zip(halftoned.data.iter().copied())
+            {
                 pixel[2] = value;
             }
             let mut out = Vec::with_capacity(rgb.pixel_count() * 3);
-            for pixel in data.chunks_exact(3) {
+            for pixel in data.as_chunks::<3>().0 {
                 out.extend(hsv_to_rgb(pixel[0], pixel[1], pixel[2]));
             }
             *frame = Frame::new(rgb.width, rgb.height, 3, out);
@@ -371,12 +383,17 @@ pub fn screentone(frame: &mut Frame, options: &ScreentoneOptions) {
         "cmyk" => {
             let rgb = to_rgb(frame);
             let mut cmyk = Vec::with_capacity(rgb.pixel_count() * 4);
-            for pixel in rgb.data.chunks_exact(3) {
+            for pixel in rgb.data.as_chunks::<3>().0 {
                 cmyk.extend(rgb_to_cmyk(pixel[0], pixel[1], pixel[2]));
             }
             let mut channels = Vec::with_capacity(4);
             for channel in 0..4 {
-                let plane: Vec<f32> = cmyk.chunks_exact(4).map(|pixel| pixel[channel]).collect();
+                let plane: Vec<f32> = cmyk
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|pixel| pixel[channel])
+                    .collect();
                 channels.push(screentone_plane(
                     &plane, rgb.width, rgb.height, options, channel, scale, false,
                 ));
