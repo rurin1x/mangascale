@@ -841,9 +841,10 @@ pub fn run(
                     && let EditorNode::CvtColor { cvt_type } = &next.node
                     && matches!(
                         cvt_type,
-                        CvtColorType::Rgb2Gray | CvtColorType::Rgb2Gray709 | CvtColorType::Rgb2Gray2020
-                    )
-                {
+                        CvtColorType::Rgb2Gray
+                            | CvtColorType::Rgb2Gray709
+                            | CvtColorType::Rgb2Gray2020
+                    ) {
                     let mut gray = frame.clone();
                     ops::cvt_color(&mut gray, *cvt_type);
                     ops::resize(&gray, w, h, *filter)
@@ -1083,7 +1084,14 @@ mod tests {
 
     #[test]
     fn grayscale_resize_optimization_matches_the_node_order() {
-        let mut source = Frame::new(33, 21, 3, (0..33 * 21 * 3).map(|value| (value % 251) as f32 / 250.0).collect());
+        let mut source = Frame::new(
+            33,
+            21,
+            3,
+            (0..33 * 21 * 3)
+                .map(|value| (value % 251) as f32 / 250.0)
+                .collect(),
+        );
         let direct = ops::resize(&source, 19, 13, ResizeFilter::Shamming4);
         let mut direct = direct;
         ops::cvt_color(&mut direct, CvtColorType::Rgb2Gray2020);
