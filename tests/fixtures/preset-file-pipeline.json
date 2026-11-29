@@ -1,0 +1,24 @@
+[
+  {
+    "type": "file_reader",
+    "options": {
+      "path": "tests/fixtures/synthetic-manga.png",
+      "mode": "rgb"
+    }
+  },
+  {
+    "type": "upscale",
+    "options": {
+      "model": "4xPurePhoto-compact",
+      "tiler": "exact",
+      "exact_tiler_size": 256,
+      "dtype": "F32"
+    }
+  },
+  {
+    "type": "file_writer",
+    "options": {
+      "path": "out/result.png"
+    }
+  }
+]

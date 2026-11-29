@@ -1,0 +1,55 @@
+{
+  "schema": 1,
+  "release_tag": "models-v1",
+  "base_url": "https://github.com/rurin1x/mangascale/releases/download/models-v1",
+  "assets": [
+    {
+      "id": "4x_wtp_MangaScale_GfisrV2",
+      "filename": "4x_wtp_MangaScale_GfisrV2.pth",
+      "size": 17003835,
+      "sha256": "343617d7177f33f13bbafa7f1a1ee5c64fd0fd065c64dd55055bec2dba4748fd",
+      "upstream": "https://bucket.yor.ovh/torch_models/4x_wtp_MangaScale_GfisrV2.tar.xz",
+      "license_status": "blocked: no explicit checkpoint grant found"
+    },
+    {
+      "id": "2x_MangaScaleV3",
+      "filename": "2x_MangaScaleV3.pth",
+      "size": 67335278,
+      "sha256": "da2b113388bf199d69202b06d5c803d1dd85ce61955c7870f1106530a2ce142a",
+      "upstream": "https://bucket.yor.ovh/torch_models/2x_MangaScaleV3.tar.xz",
+      "license_status": "blocked: no explicit checkpoint grant found"
+    },
+    {
+      "id": "4x_MangaScale_v1_mosr",
+      "filename": "4x_MangaScale_v1_mosr.pth",
+      "size": 17213282,
+      "sha256": "122208045d228500676aa12038525af55b131c2c3dea6cfcc3f914fe2f5356c1",
+      "upstream": "https://bucket.yor.ovh/torch_models/4x_MangaScale_v1_mosr.tar.xz",
+      "license_status": "blocked: no explicit checkpoint grant found"
+    },
+    {
+      "id": "4x_dwtp_ds_moesr_v2",
+      "filename": "4x_dwtp_ds_moesr_v2.pth",
+      "size": 66451162,
+      "sha256": "d43df68fbd6543c47e41b6dc5ca95da82794521b26108269f75ce533d100ee65",
+      "upstream": "https://bucket.yor.ovh/torch_models/4x_dwtp_ds_moesr_v2.tar.xz",
+      "license_status": "blocked: no explicit checkpoint grant found"
+    },
+    {
+      "id": "2x_enhancr_da_smosr_v1",
+      "filename": "2x_enhancr_da_smosr_v1.safetensors",
+      "size": 22041912,
+      "sha256": "4efe1771547cdf44b0fa85ef9a3e37ccaa4db18758698dd5e6f0691be6209b7f",
+      "upstream": "https://bucket.yor.ovh/torch_models/2x_enhancr_da_smosr_v1.safetensors",
+      "license_status": "blocked: no explicit checkpoint grant found"
+    },
+    {
+      "id": "4x_IllustrationJaNai_V3detail_DAT2_28k_bf16",
+      "filename": "4x_IllustrationJaNai_V3detail_DAT2_28k_bf16.safetensors",
+      "size": 139793020,
+      "sha256": "eb9faf6a37de81406765e0c99e76ad7dafe67e4877f32e186085ac277a0e6181",
+      "upstream": "https://bucket.yor.ovh/torch_models/4x_IllustrationJaNai_V3detail_DAT2_28k_bf16.tar.xz",
+      "license_status": "blocked: no explicit checkpoint grant found"
+    }
+  ]
+}

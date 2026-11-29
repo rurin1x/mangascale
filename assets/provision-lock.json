@@ -1,0 +1,101 @@
+{
+  "python_version": "3.12.9",
+  "torch_version": "2.9.1+cu130",
+  "cuda_version": "13.0",
+  "minimum_driver": "580.65",
+  "runtime_installed_bytes": {
+    "cuda": 2985481791,
+    "cpu": 643941787,
+    "models": 329838489
+  },
+  "python": {
+    "id": "cpython",
+    "filename": "python-3.12.9-embed-amd64.zip",
+    "url": "https://www.python.org/ftp/python/3.12.9/python-3.12.9-embed-amd64.zip",
+    "sha256": "615861fb801e8b04c847598db4e1e46e4b046295017caa37cb5486dde72b5865",
+    "size": 11098289,
+    "license": "Python Software Foundation License"
+  },
+  "wheels": [
+    {
+      "id": "torch",
+      "filename": "torch-2.9.1+cu130-cp312-cp312-win_amd64.whl",
+      "url": "https://download-r2.pytorch.org/whl/cu130/torch-2.9.1%2Bcu130-cp312-cp312-win_amd64.whl",
+      "sha256": "cd3232a562ad2a2699d48130255e1b24c07dfe694a40dcd24fad683c752de121",
+      "size": 1862081240,
+      "license": "BSD-3-Clause"
+    },
+    {
+      "id": "numpy",
+      "filename": "numpy-2.5.5-cp312-cp312-win_amd64.whl",
+      "url": "https://files.pythonhosted.org/packages/d1/71/b1ce51834c21020d189332979d38ba7350eb6cd7ca8c8ec424a663b0ca6f/numpy-2.5.5-cp312-cp312-win_amd64.whl",
+      "sha256": "919eb420662b0b4ba34889df503f3d5329775b0c1d5f7e5f5af4fba8315b1e30",
+      "size": 12580189,
+      "license": "BSD-3-Clause"
+    },
+    {
+      "id": "typing-extensions",
+      "filename": "typing_extensions-4.16.0-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/49/d3/b8441a820a491ddfc024b0b0cf0393375b75ea13866d9c66727e54c2fc80/typing_extensions-4.16.0-py3-none-any.whl",
+      "sha256": "481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8",
+      "size": 45571,
+      "license": "Python Software Foundation License"
+    },
+    {
+      "id": "opencv-python-headless",
+      "filename": "opencv_python_headless-5.1.0.95-cp37-abi3-win_amd64.whl",
+      "url": "https://files.pythonhosted.org/packages/26/d1/a52c8d8e1cecf86725930170dfba1c7c1f59674ac8f131e96583aa41433d/opencv_python_headless-5.1.0.95-cp37-abi3-win_amd64.whl",
+      "sha256": "2fd11ce2e88feb28869ad5762a31546ce0062e7c55c130c425ccd3918a19e4fa",
+      "size": 47789463,
+      "license": "Apache-2.0"
+    },
+    {
+      "id": "resr",
+      "filename": "resr-1.1.0-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/d5/6a/99fff141a193668311e9645622c2c46eeaebb5f919eec82ab994da9db17b/resr-1.1.0-py3-none-any.whl",
+      "sha256": "47a42a1b800661c988317f88e8c61d46d2060e37c834f8ab7c9875cdf1ad2b86",
+      "size": 7320,
+      "license": "MIT"
+    },
+    {
+      "id": "resselt",
+      "filename": "resselt-1.4.1-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/e2/90/91e7aed4650cb827118bbde13df418d2010866ae085d20ae1f29167cd43f/resselt-1.4.1-py3-none-any.whl",
+      "sha256": "7d2f4d11eb5a0d78f59f7fd849a93013e832b9531d8ffb6e09b1319fdd397187",
+      "size": 186225,
+      "license": "MIT"
+    },
+    {
+      "id": "pepeline",
+      "filename": "pepeline-1.4.0-cp310-abi3-win_amd64.whl",
+      "url": "https://files.pythonhosted.org/packages/7c/e6/634cd832ac1b6d2742d2f92c2315c5b750ac82b45786a9c8f64aeca856d5/pepeline-1.4.0-cp310-abi3-win_amd64.whl",
+      "sha256": "709d373180547401ec96ecb277256b6d11e6e9d22c755441dcae6ab4fcba5de3",
+      "size": 3952481,
+      "license": "MIT"
+    },
+    {
+      "id": "einops",
+      "filename": "einops-0.8.2-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/2a/09/f8d8f8f31e4483c10a906437b4ce31bdf3d6d417b73fe33f1a8b59e34228/einops-0.8.2-py3-none-any.whl",
+      "sha256": "54058201ac7087911181bfec4af6091bb59380360f069276601256a76af08193",
+      "size": 65638,
+      "license": "MIT"
+    },
+    {
+      "id": "safetensors",
+      "filename": "safetensors-0.5.3-cp38-abi3-win_amd64.whl",
+      "url": "https://files.pythonhosted.org/packages/69/e2/b011c38e5394c4c18fb5500778a55ec43ad6106126e74723ffaee246f56e/safetensors-0.5.3-cp38-abi3-win_amd64.whl",
+      "sha256": "836cbbc320b47e80acd40e44c8682db0e8ad7123209f69b093def21ec7cafd11",
+      "size": 308878,
+      "license": "Apache-2.0"
+    }
+  ],
+  "cpu_torch": {
+    "id": "torch-cpu",
+    "filename": "torch-2.9.1-cp312-cp312-win_amd64.whl",
+    "url": "https://files.pythonhosted.org/packages/b1/1a/64f5769025db846a82567fa5b7d21dba4558a7234ee631712ee4771c436c/torch-2.9.1-cp312-cp312-win_amd64.whl",
+    "sha256": "81a285002d7b8cfd3fdf1b98aa8df138d41f1a8334fd9ea37511517cedf43083",
+    "size": 110940568,
+    "license": "BSD-3-Clause"
+  }
+}

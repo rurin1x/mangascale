@@ -1,0 +1,41 @@
+[package]
+name = "mangascale"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Native MangaScale image upscaling workspace"
+license = "MIT"
+publish = false
+
+[dependencies]
+gpui = { git = "https://github.com/zed-industries/zed", rev = "9fa23a0cf0d173f29afc19998b029855ba298326" }
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "9fa23a0cf0d173f29afc19998b029855ba298326", default-features = false, features = ["font-kit", "wayland", "x11"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-23", "cuda"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+fast_image_resize = "=6.1.0"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+rand = "0.9"
+rand_distr = "0.5"
+sha2 = "0.10"
+base64 = "0.22"
+libloading = "0.8"
+ureq = { version = "3", features = ["rustls"] }
+tar = "0.4.46"
+lzma-rs = "0.3.0"
+
+[build-dependencies]
+embed-resource = "3"
+
+[dev-dependencies]
+rmp-serde = "1"
+
+[target.'cfg(windows)'.dependencies]
+rfd = "0.15"
+windows-sys = { version = "0.59", features = ["Win32_Globalization", "Win32_System_LibraryLoader", "Win32_Graphics_Dwm", "Win32_Storage_FileSystem", "Win32_UI_WindowsAndMessaging"] }
+raw-window-handle = "0.6"
+
+[profile.release]
+debug = false
+opt-level = 3
