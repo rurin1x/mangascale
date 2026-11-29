@@ -952,6 +952,18 @@ impl Workspace {
         if self.output.is_none() {
             return Some(self.t().run_no_output.to_string());
         }
+        if let (Some(source), Some(output)) = (&self.source, &self.output) {
+            let same = std::fs::canonicalize(source)
+                .ok()
+                .zip(std::fs::canonicalize(output).ok())
+                .is_some_and(|(source, output)| source == output);
+            if same {
+                return Some(match self.locale {
+                    Locale::En => "Source and output folders must differ.".to_string(),
+                    Locale::Ru => "Папки источников и вывода должны различаться.".to_string(),
+                });
+            }
+        }
         let model = self.nodes.iter().find_map(|node| match &node.node {
             EditorNode::Upscale { model, .. } => Some(model.clone()),
             _ => None,
