@@ -3119,6 +3119,7 @@ dependencies = [
  "fast_image_resize",
  "gpui",
  "image",
+ "libloading 0.8.9",
  "ort",
  "rand 0.9.5",
  "rand_distr",

@@ -5,6 +5,8 @@
 //! vendor libraries and model weights. CUDA is used only when it actually
 //! loads; an explicit NVIDIA choice never falls back silently.
 
+#[cfg(windows)]
+pub mod fft;
 pub mod tiling;
 
 use std::path::{Path, PathBuf};
@@ -14,6 +16,7 @@ use image::RgbImage;
 use ort::environment::Environment;
 use ort::session::Session;
 use ort::session::builder::GraphOptimizationLevel;
+use ort::session::builder::SessionBuilder;
 use ort::value::Tensor;
 use serde::{Deserialize, Serialize};
 
@@ -282,6 +285,18 @@ pub struct Upscaler {
     session: Session,
     info: ModelInfo,
     device: ActiveDevice,
+    pad_even: bool,
+}
+
+#[cfg(windows)]
+#[allow(clippy::result_large_err)] // ORT's builder error wraps the whole builder.
+fn cuda_options(builder: SessionBuilder) -> Result<SessionBuilder, ort::Error<SessionBuilder>> {
+    let domain =
+        crate::inference::fft::domain().expect("the static custom FFT domain is always valid");
+    // The CUDA arena measured 11.4 GB for a 896 px GFISR tile with memory
+    // pattern reuse, then ran the next tile 6.5x slower. Plain allocation
+    // kept the tile at 2.3 s and avoided that cliff.
+    builder.with_operators(domain)?.with_memory_pattern(false)
 }
 
 impl Upscaler {
@@ -312,6 +327,8 @@ impl Upscaler {
                     .with_optimization_level(GraphOptimizationLevel::All)
                     .map_err(|error| session_error(choice, error.to_string()))?
                     .with_execution_providers([cuda_provider()]);
+                #[cfg(windows)]
+                let cuda_builder = cuda_builder.and_then(cuda_options);
                 match cuda_builder {
                     Ok(mut candidate) => match candidate.commit_from_file(path) {
                         Ok(session) => {
@@ -334,6 +351,11 @@ impl Upscaler {
             }
         }
 
+        #[cfg(windows)]
+        if device == ActiveDevice::Cuda {
+            builder =
+                cuda_options(builder).map_err(|error| session_error(choice, error.to_string()))?;
+        }
         let session = builder
             .commit_from_file(path)
             .map_err(|error| session_error(choice, error.to_string()))?;
@@ -393,6 +415,11 @@ impl Upscaler {
         if channels != 3 {
             return Err(OpenError::UnsupportedChannels(channels));
         }
+        let pad_even = session
+            .metadata()
+            .ok()
+            .and_then(|metadata| metadata.custom("fft"))
+            .is_some();
         Ok(Self {
             session,
             info: ModelInfo {
@@ -403,6 +430,7 @@ impl Upscaler {
                 input_width,
             },
             device,
+            pad_even,
         })
     }
 
@@ -417,7 +445,7 @@ impl Upscaler {
     fn run_tile(&mut self, tile: &RgbImage) -> Result<(u32, u32, Vec<f32>), RunError> {
         let (original_width, original_height) = tile.dimensions();
         let mut padded_storage = None;
-        if let (Some(input_height), Some(input_width)) =
+        let target = if let (Some(input_height), Some(input_width)) =
             (self.info.input_height, self.info.input_width)
         {
             if original_height > input_height || original_width > input_width {
@@ -428,17 +456,27 @@ impl Upscaler {
                     ),
                 });
             }
-            if original_height != input_height || original_width != input_width {
-                let mut padded = RgbImage::new(input_width, input_height);
-                for y in 0..input_height {
-                    for x in 0..input_width {
-                        let source_x = x.min(original_width - 1);
-                        let source_y = y.min(original_height - 1);
-                        padded.put_pixel(x, y, *tile.get_pixel(source_x, source_y));
-                    }
+            Some((input_width, input_height))
+        } else if self.pad_even {
+            Some((
+                original_width + (original_width & 1),
+                original_height + (original_height & 1),
+            ))
+        } else {
+            None
+        };
+        if let Some((target_width, target_height)) = target
+            && (target_width != original_width || target_height != original_height)
+        {
+            let mut padded = RgbImage::new(target_width, target_height);
+            for y in 0..target_height {
+                for x in 0..target_width {
+                    let source_x = x.min(original_width - 1);
+                    let source_y = y.min(original_height - 1);
+                    padded.put_pixel(x, y, *tile.get_pixel(source_x, source_y));
                 }
-                padded_storage = Some(padded);
             }
+            padded_storage = Some(padded);
         }
         let tile = padded_storage.as_ref().unwrap_or(tile);
         let (width, height) = tile.dimensions();
