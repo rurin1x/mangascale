@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use crate::inference::Upscaler;
+use crate::inference::{EngineChoice, Upscaler};
 
 use super::effects;
 use super::frame::Frame;
@@ -103,6 +103,7 @@ pub enum EditorNode {
     },
     Upscale {
         model: ModelRef,
+        engine: EngineChoice,
         dtype: String,
         tiler: Tiler,
         exact_tiler_size: u32,
@@ -227,6 +228,7 @@ fn upscale(model: &str, dtype: &str, size: u32) -> EditorPipelineNode {
         2,
         EditorNode::Upscale {
             model: ModelRef::Named(model.to_string()),
+            engine: EngineChoice::Auto,
             dtype: dtype.to_string(),
             tiler: Tiler::Exact,
             exact_tiler_size: size,
@@ -528,6 +530,15 @@ pub fn nodes_from_json(text: &str) -> Result<Vec<EditorPipelineNode>, String> {
                 folder: kind == "folder_reader",
             },
             "upscale" => EditorNode::Upscale {
+                engine: object
+                    .get("meta")
+                    .and_then(|meta| meta.get("mangascale_engine"))
+                    .map(|value| {
+                        serde_json::from_value(value.clone())
+                            .map_err(|error| format!("node {index} has an invalid engine: {error}"))
+                    })
+                    .transpose()?
+                    .unwrap_or_default(),
                 model: {
                     let selected = model("model");
                     if boolean("is_own_model").unwrap_or(false) {
@@ -754,6 +765,7 @@ pub fn nodes_json(nodes: &[EditorPipelineNode]) -> String {
                     exact_tiler_size,
                     target_scale,
                     allow_cpu_upscale,
+                    ..
                 } => {
                     options.insert(
                         "model".into(),
@@ -966,13 +978,19 @@ pub fn nodes_json(nodes: &[EditorPipelineNode]) -> String {
                     }
                 }
             }
-            serde_json::json!({
+            let mut node = serde_json::json!({
                 "type": item.node.kind(),
                 "name": item.name,
                 "enabled": item.enabled,
                 "collapsed": item.collapsed,
                 "options": options,
-            })
+            });
+            if let EditorNode::Upscale { engine, .. } = &item.node
+                && *engine != EngineChoice::Auto
+            {
+                node["meta"] = serde_json::json!({"mangascale_engine": engine});
+            }
+            node
         })
         .collect();
     serde_json::to_string_pretty(&serde_json::json!({ "nodes": value }))
@@ -1014,7 +1032,10 @@ pub fn config_json(nodes: &[EditorPipelineNode]) -> String {
             object.remove("enabled");
             object.remove("collapsed");
             if nodes.get(index).is_some_and(|node| !node.enabled) {
-                object.insert("meta".into(), serde_json::json!({"disabled": true}));
+                object
+                    .entry("meta")
+                    .or_insert_with(|| serde_json::json!({}))["disabled"] =
+                    serde_json::Value::Bool(true);
             }
             if let Some(options) = object
                 .get_mut("options")
@@ -1424,24 +1445,21 @@ pub fn run_file(
         .filter(|node| node.enabled && matches!(node.node, EditorNode::Upscale { .. }))
         .collect();
     if let Some(first) = upscale_nodes.first()
-        && let EditorNode::Upscale { model, .. } = &first.node
+        && let EditorNode::Upscale { model, engine, .. } = &first.node
         && upscale_nodes.iter().any(
-            |node| matches!(&node.node, EditorNode::Upscale { model: other, .. } if other != model),
+            |node| matches!(&node.node, EditorNode::Upscale { model: other, engine: other_engine, .. } if other != model || other_engine != engine),
         )
     {
         return Err(RunError::Invalid(vec![super::Issue::UnsupportedOption {
             node: first.id,
             field: "model",
-            value: "different models in one pipeline".to_string(),
+            value: "different models or backends in one pipeline".to_string(),
         }]));
     }
-    let model = nodes
-        .iter()
-        .filter(|node| node.enabled)
-        .find_map(|node| match &node.node {
-            EditorNode::Upscale { model, .. } => Some(model.clone()),
-            _ => None,
-        });
+    let model = upscale_nodes.first().and_then(|node| match &node.node {
+        EditorNode::Upscale { model, engine, .. } => Some((model.clone(), *engine)),
+        _ => None,
+    });
     let mut nodes = nodes.to_vec();
     for node in &mut nodes {
         if let EditorNode::Writer { path, .. } = &mut node.node {
@@ -1449,17 +1467,18 @@ pub fn run_file(
         }
     }
     let mut backend = match model {
-        Some(ModelRef::Named(name)) => {
+        Some((ModelRef::Named(name), engine)) => {
             let path = models_dir.join(format!("{name}.onnx"));
-            Upscaler::open(&path, device).map_err(|error| RunError::Backend {
-                detail: error.to_string(),
+            Upscaler::open_with_engine(&path, device, engine).map_err(|error| {
+                RunError::Backend {
+                    detail: error.to_string(),
+                }
             })?
         }
-        Some(ModelRef::Path(path)) => {
-            Upscaler::open(&path, device).map_err(|error| RunError::Backend {
-                detail: error.to_string(),
-            })?
-        }
+        Some((ModelRef::Path(path), engine)) => Upscaler::open_with_engine(&path, device, engine)
+            .map_err(|error| RunError::Backend {
+            detail: error.to_string(),
+        })?,
         None => return Err(RunError::Invalid(vec![super::Issue::MissingModel])),
     };
     let cancel = AtomicBool::new(false);
@@ -1476,6 +1495,31 @@ pub fn run_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_upscale_engine_survives_preset_and_runner_config() {
+        let mut nodes = StockPreset::Mangascale.nodes();
+        let upscale = nodes
+            .iter_mut()
+            .find(|node| matches!(node.node, EditorNode::Upscale { .. }))
+            .unwrap();
+        let EditorNode::Upscale { engine, .. } = &mut upscale.node else {
+            unreachable!()
+        };
+        *engine = EngineChoice::PyTorchCuda;
+        upscale.enabled = false;
+        for json in [nodes_json(&nodes), config_json(&nodes)] {
+            let imported = nodes_from_json(&json).unwrap();
+            assert!(imported.iter().any(|node| !node.enabled
+                && matches!(
+                    node.node,
+                    EditorNode::Upscale {
+                        engine: EngineChoice::PyTorchCuda,
+                        ..
+                    }
+                )));
+        }
+    }
 
     #[test]
     fn editor_json_round_trips_every_stock_preset() {

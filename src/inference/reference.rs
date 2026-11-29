@@ -30,6 +30,15 @@ impl ReferenceUpscaler {
         if choice == DeviceChoice::Cpu {
             return Ok(None);
         }
+        // The worker only knows the GFISR architecture. Do not redirect other
+        // model choices when the owner has the optional environment set.
+        if !model
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_some_and(|stem| stem.contains("GfisrV2"))
+        {
+            return Ok(None);
+        }
         let Some(worker) = std::env::var_os("MANGASCALE_PYTORCH_WORKER").map(PathBuf::from) else {
             return Ok(None);
         };
@@ -46,15 +55,6 @@ impl ReferenceUpscaler {
                     checkpoint.display()
                 ),
             });
-        }
-        // The worker only knows the GFISR architecture. Do not redirect other
-        // model choices when the owner has the optional environment set.
-        if !model
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .is_some_and(|stem| stem.contains("GfisrV2"))
-        {
-            return Ok(None);
         }
         let python = std::env::var_os("MANGASCALE_PYTHON").unwrap_or_else(|| "python".into());
         let mut command = Command::new(python);

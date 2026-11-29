@@ -65,18 +65,45 @@ icons! {
 /// Keep the system titlebar dark like the rest of the editor, independent of
 /// the Windows app theme.
 #[cfg(windows)]
-fn apply_dark_titlebar(window: &Window) {
+fn apply_window_appearance(window: &Window) {
     use raw_window_handle::RawWindowHandle;
     use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_SHARED, LoadImageW, SM_CXICON,
+        SM_CXSMICON, SM_CYICON, SM_CYSMICON, SendMessageW, WM_SETICON,
+    };
 
     let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(window) else {
         return;
     };
     if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+        let hwnd = win32.hwnd.get() as *mut core::ffi::c_void;
         let enabled: i32 = 1;
         unsafe {
+            let module = GetModuleHandleW(std::ptr::null());
+            if !module.is_null() {
+                // Resource 101 is embedded in the executable by assets/windows.rc.
+                let icon_resource = 101usize as *const u16;
+                for (kind, width, height) in [
+                    (ICON_SMALL, SM_CXSMICON, SM_CYSMICON),
+                    (ICON_BIG, SM_CXICON, SM_CYICON),
+                ] {
+                    let icon = LoadImageW(
+                        module,
+                        icon_resource,
+                        IMAGE_ICON,
+                        GetSystemMetrics(width),
+                        GetSystemMetrics(height),
+                        LR_SHARED,
+                    );
+                    if !icon.is_null() {
+                        SendMessageW(hwnd, WM_SETICON, kind as usize, icon as isize);
+                    }
+                }
+            }
             DwmSetWindowAttribute(
-                win32.hwnd.get() as *mut core::ffi::c_void,
+                hwnd,
                 DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
                 &enabled as *const i32 as *const core::ffi::c_void,
                 std::mem::size_of::<i32>() as u32,
@@ -86,7 +113,7 @@ fn apply_dark_titlebar(window: &Window) {
 }
 
 #[cfg(not(windows))]
-fn apply_dark_titlebar(_window: &Window) {}
+fn apply_window_appearance(_window: &Window) {}
 
 #[cfg(windows)]
 fn pick_folder_dialog(title: &str) -> Option<PathBuf> {
@@ -108,5 +135,22 @@ fn pick_model_file(title: &str) -> Option<PathBuf> {
 
 #[cfg(not(windows))]
 fn pick_model_file(_title: &str) -> Option<PathBuf> {
+    None
+}
+
+#[cfg(windows)]
+fn pick_output_file(title: &str, format: crate::pipeline::OutputFormat) -> Option<PathBuf> {
+    let (label, extension) = match format {
+        crate::pipeline::OutputFormat::Png => ("PNG", "png"),
+        crate::pipeline::OutputFormat::Jpeg => ("JPEG", "jpg"),
+    };
+    rfd::FileDialog::new()
+        .set_title(title)
+        .add_filter(label, &[extension])
+        .save_file()
+}
+
+#[cfg(not(windows))]
+fn pick_output_file(_title: &str, _format: crate::pipeline::OutputFormat) -> Option<PathBuf> {
     None
 }

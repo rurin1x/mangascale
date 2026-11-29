@@ -13,10 +13,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::prelude::*;
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Application, Bounds, ClickEvent, ClipboardItem,
-    Context, CursorStyle, FocusHandle, FontWeight, HighlightStyle, KeyDownEvent, MouseButton,
+    Animation, AnimationExt, AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context,
+    CursorStyle, FocusHandle, FontWeight, HighlightStyle, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Point, Render, Rgba, ScrollDelta,
-    ScrollWheelEvent, SharedString, StyledText, Task, TextStyle, WhiteSpace, Window, WindowBounds,
+    ScrollEvent, SharedString, StyledText, Task, TextStyle, WhiteSpace, Window, WindowBounds,
     WindowOptions, actions, div, ease_in_out, img, px, relative, rgb, rgba, size, svg,
 };
 use image::{Frame as ImageFrame, RgbaImage};
@@ -27,7 +27,7 @@ use crate::app::plugins::{self as plugin_store, InstalledPlugin, PluginStore};
 use crate::app::presets::{self as preset_store, PresetStore};
 use crate::app::settings::{self, LanguageChoice, Settings};
 use crate::compat;
-use crate::inference::{self, DeviceChoice};
+use crate::inference::{self, DeviceChoice, EngineChoice};
 use crate::pipeline::parity::{self, EditorNode, EditorPipelineNode, ModelRef, StockPreset};
 use crate::pipeline::{self, OutputFormat, Progress, RunError, Stage, Tiler, UpscaleBackend};
 
@@ -158,7 +158,7 @@ pub fn run() {
     let system_languages = i18n::system_languages();
     let locale = i18n::resolve(settings.language, &system_languages);
     let initial = std::env::args().nth(1).map(PathBuf::from);
-    Application::new()
+    gpui_platform::application()
         .with_assets(crate::ui::Assets)
         .run(move |cx: &mut App| {
             cx.bind_keys([
@@ -206,10 +206,10 @@ pub fn run() {
                 )
                 .expect("open the main window");
             window
-                .update(cx, |_, window, _| {
+                .update(cx, |_, window, cx| {
                     window.set_window_title("MangaScale");
-                    window.focus(&focus);
-                    super::apply_dark_titlebar(window);
+                    window.focus(&focus, cx);
+                    super::apply_window_appearance(window);
                 })
                 .ok();
             cx.activate(true);
@@ -260,6 +260,8 @@ enum NumField {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ChoiceField {
     ReaderMode,
+    Model,
+    Engine,
     Dtype,
     Tiler,
     CannyType,
@@ -352,7 +354,6 @@ struct Diagnostic {
 }
 
 struct ResultView {
-    path: PathBuf,
     width: u32,
     height: u32,
     elapsed: Duration,
@@ -447,7 +448,6 @@ struct Workspace {
     output: Option<PathBuf>,
     models_dir: PathBuf,
     models: Vec<PathBuf>,
-    runtime: inference::RuntimeStatus,
     panel: PanelTab,
     panel_last_rendered: PanelTab,
     panel_outgoing: Option<PanelTab>,
@@ -473,7 +473,6 @@ struct Workspace {
     panel_more: bool,
     preset_menu: bool,
     language_menu: bool,
-    models_open: bool,
     running: Option<Running>,
     run_seq: u64,
     job: Option<Job>,
@@ -569,7 +568,6 @@ impl Workspace {
             output,
             models_dir: models_dir.clone(),
             models: inference::scan_models(&models_dir),
-            runtime: inference::runtime_status(),
             panel: PanelTab::Code,
             panel_last_rendered: PanelTab::Code,
             panel_outgoing: None,
@@ -595,7 +593,6 @@ impl Workspace {
             panel_more: false,
             preset_menu: false,
             language_menu: false,
-            models_open: false,
             running: None,
             run_seq: 0,
             job: None,
@@ -648,9 +645,10 @@ impl Workspace {
                     *path = source.clone();
                     *folder = self.source_file.is_none();
                 }
-                EditorNode::Writer { path, folder, .. } => {
+                EditorNode::Writer {
+                    path, folder: true, ..
+                } if path.is_none() => {
                     *path = output.clone();
-                    *folder = true;
                 }
                 _ => {}
             }
@@ -667,13 +665,13 @@ impl Workspace {
         self.editing = Some(editing);
         self.edit_caret = value.chars().count();
         self.edit_buffer = value;
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
     fn begin_edit(&mut self, editing: Editing, window: &mut Window, cx: &mut Context<Self>) {
         if self.editing.as_ref() == Some(&editing) {
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
             cx.notify();
             return;
         }
@@ -799,7 +797,6 @@ impl Workspace {
                 || self.swap_menu.is_some()
                 || self.preset_menu
                 || self.panel_more
-                || self.models_open
                 || self.language_menu
                 || self.open_choice.is_some();
             if had_overlay {
@@ -902,7 +899,6 @@ impl Workspace {
         self.swap_menu = None;
         self.preset_menu = false;
         self.panel_more = false;
-        self.models_open = false;
         self.language_menu = false;
         self.open_choice = None;
         if matches!(
@@ -1002,23 +998,19 @@ impl Workspace {
                 }
             }
             Editing::WriterPath(id) => {
-                let path = PathBuf::from(text.trim());
-                let mut folder = true;
+                let path = (!text.trim().is_empty()).then(|| PathBuf::from(text.trim()));
                 if let Some(node) = self.nodes.iter_mut().find(|node| node.id == id)
                     && let EditorNode::Writer {
                         path: target,
-                        folder: is_folder,
+                        folder,
                         ..
                     } = &mut node.node
                 {
-                    *target = Some(path.clone());
-                    folder = *is_folder;
+                    if node.enabled {
+                        self.output = writer_directory(path.as_deref(), *folder);
+                    }
+                    *target = path;
                 }
-                self.output = if folder || path.is_dir() {
-                    Some(path)
-                } else {
-                    path.parent().map(Path::to_path_buf)
-                };
             }
             Editing::PsdSource(id) => {
                 if let Some(node) = self.nodes.iter_mut().find(|node| node.id == id)
@@ -1272,6 +1264,13 @@ impl Workspace {
             match (&mut node.node, field) {
                 (EditorNode::Reader { mode, .. }, ChoiceField::ReaderMode) => {
                     *mode = cycle(mode, &["rgb", "gray", "dynamic"]).to_string()
+                }
+                (EditorNode::Upscale { engine, .. }, ChoiceField::Engine) => {
+                    let index = ENGINES
+                        .iter()
+                        .position(|choice| choice == engine)
+                        .unwrap_or(0);
+                    *engine = ENGINES[(index + 1) % ENGINES.len()];
                 }
                 (EditorNode::Upscale { dtype, .. }, ChoiceField::Dtype) => {
                     *dtype = cycle(dtype, &["F32", "F16", "BF16"]).to_string()
@@ -1557,9 +1556,37 @@ impl Workspace {
     }
 
     fn choose_output(&mut self, cx: &mut Context<Self>) {
-        if let Some(path) = super::pick_folder_dialog(self.t().pick_output) {
-            self.output = Some(path);
-            self.sync_paths();
+        if let Some(id) = self.nodes.iter().find_map(|node| {
+            (node.enabled && matches!(node.node, EditorNode::Writer { .. })).then_some(node.id)
+        }) {
+            self.choose_writer_path(id, cx);
+        }
+    }
+
+    fn choose_writer_path(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(node) = self.nodes.iter_mut().find(|node| node.id == id) else {
+            return;
+        };
+        let EditorNode::Writer {
+            path,
+            folder,
+            format,
+            ..
+        } = &mut node.node
+        else {
+            return;
+        };
+        let title = i18n::strings(self.locale).pick_output;
+        let selection = if *folder {
+            super::pick_folder_dialog(title)
+        } else {
+            super::pick_output_file(title, *format)
+        };
+        if let Some(selected) = selection {
+            if node.enabled {
+                self.output = writer_directory(Some(&selected), *folder);
+            }
+            *path = Some(selected);
             cx.notify();
         }
     }
@@ -1720,6 +1747,7 @@ impl Workspace {
                 }
                 EditorNode::Upscale {
                     model,
+                    engine,
                     dtype,
                     tiler,
                     exact_tiler_size,
@@ -1732,7 +1760,7 @@ impl Workspace {
                             Severity::Error,
                             i18n::diag_field(self.locale, "model", strings.missing_path),
                         );
-                    } else if resolve_model(model, &self.models_dir).is_none() {
+                    } else if engine_model_path(model, &self.models_dir, *engine).is_none() {
                         push(
                             Severity::Error,
                             i18n::diag_field(
@@ -2050,13 +2078,13 @@ impl Workspace {
             .iter()
             .filter(|node| node.enabled)
             .find_map(|node| match &node.node {
-                EditorNode::Upscale { model, .. } => Some(model.clone()),
+                EditorNode::Upscale { model, engine, .. } => Some((model, *engine)),
                 _ => None,
             });
-        if let Some(model) = model
-            && resolve_model(&model, &self.models_dir).is_none()
+        if let Some((model, engine)) = model
+            && engine_model_path(model, &self.models_dir, engine).is_none()
         {
-            return Some(format!("{}: {}", self.t().run_no_model, model_name(&model)));
+            return Some(format!("{}: {}", self.t().run_no_model, model_name(model)));
         }
         let enabled: Vec<&EditorPipelineNode> = nodes.iter().filter(|node| node.enabled).collect();
         if enabled
@@ -2087,14 +2115,14 @@ impl Workspace {
             .filter(|node| matches!(node.node, EditorNode::Upscale { .. }))
             .collect();
         if let Some(first) = upscales.first()
-            && let EditorNode::Upscale { model, .. } = &first.node
+            && let EditorNode::Upscale { model, engine, .. } = &first.node
             && upscales.iter().any(|node| {
-                matches!(&node.node, EditorNode::Upscale { model: other, .. } if other != model)
+                matches!(&node.node, EditorNode::Upscale { model: other, engine: other_engine, .. } if other != model || other_engine != engine)
             })
         {
             return Some(match self.locale {
-                Locale::En => "Upscale nodes in one run must use the same model.".to_string(),
-                Locale::Ru => "Узлы увеличения в одном запуске должны использовать одну модель."
+                Locale::En => "Upscale nodes in one run must use the same model and backend.".to_string(),
+                Locale::Ru => "Узлы увеличения в одном запуске должны использовать одну модель и один движок."
                     .to_string(),
             });
         }
@@ -2139,7 +2167,7 @@ impl Workspace {
     }
 
     fn preflight(&self) -> Option<String> {
-        self.preflight_for(&self.nodes, self.output.as_deref())
+        self.preflight_for(&self.nodes, writer_output(&self.nodes).as_deref())
     }
 
     fn start_run(&mut self, cx: &mut Context<Self>) {
@@ -2155,7 +2183,7 @@ impl Workspace {
         self.dismiss_overlays();
         let workers: Vec<InstalledPlugin> = self.plugin_store.workers().cloned().collect();
         if workers.is_empty() {
-            if let Some(output) = self.output.clone() {
+            if let Some(output) = writer_output(&self.nodes) {
                 let nodes = self.nodes.clone();
                 self.start_run_prepared(nodes, output, cx);
             } else {
@@ -2193,22 +2221,7 @@ impl Workspace {
                 match result {
                     Ok((text, names)) => match parity::nodes_from_json(&text) {
                         Ok(nodes) => {
-                            let output = nodes
-                                .iter()
-                                .filter(|node| node.enabled)
-                                .find_map(|node| match &node.node {
-                                    EditorNode::Writer {
-                                        path: Some(path),
-                                        folder,
-                                        ..
-                                    } => Some(if *folder {
-                                        path.clone()
-                                    } else {
-                                        path.parent().map(Path::to_path_buf).unwrap_or_default()
-                                    }),
-                                    _ => None,
-                                })
-                                .or_else(|| workspace.output.clone());
+                            let output = writer_output(&nodes);
                             match output {
                                 Some(output) if !output.as_os_str().is_empty() => {
                                     workspace.notice = Some(format!(
@@ -2289,12 +2302,12 @@ impl Workspace {
             cx.notify();
             return;
         }
-        let Some(model) =
+        let Some((model, engine)) =
             nodes
                 .iter()
                 .filter(|node| node.enabled)
                 .find_map(|node| match &node.node {
-                    EditorNode::Upscale { model, .. } => Some(model.clone()),
+                    EditorNode::Upscale { model, engine, .. } => Some((model.clone(), *engine)),
                     _ => None,
                 })
         else {
@@ -2393,8 +2406,7 @@ impl Workspace {
             let first = first.clone();
             self.load_source_preview(&first);
         }
-        self.runtime = inference::runtime_status();
-        let model_path = match resolve_model(&model, &self.models_dir) {
+        let model_path = match engine_model_path(&model, &self.models_dir, engine) {
             Some(path) => path,
             None => {
                 self.notice = Some(format!("{}: {}", self.t().run_no_model, model_name(&model)));
@@ -2428,6 +2440,7 @@ impl Workspace {
                     mode,
                     model_path,
                     device,
+                    engine,
                     locale,
                     worker_cancel,
                 )
@@ -2465,7 +2478,6 @@ impl Workspace {
             || self.swap_menu.is_some()
             || self.preset_menu
             || self.panel_more
-            || self.models_open
             || self.language_menu
             || self.open_choice.is_some();
         if self.editing.is_some() || overlay {
@@ -2587,7 +2599,6 @@ impl Workspace {
                     }
                     let image = render_image(&preview);
                     self.result = Some(ResultView {
-                        path: output,
                         width,
                         height,
                         elapsed: self
@@ -3017,7 +3028,7 @@ impl Workspace {
                                 this.edit_buffer.clear();
                                 this.edit_caret = 0;
                                 this.editing = Some(Editing::AddSearch);
-                                window.focus(&this.focus);
+                                window.focus(&this.focus, cx);
                             }
                             cx.notify();
                         },
@@ -4001,19 +4012,35 @@ impl Workspace {
             }
             EditorNode::Upscale {
                 model,
+                engine,
                 dtype,
                 tiler,
                 exact_tiler_size,
                 target_scale,
                 allow_cpu_upscale,
             } => {
-                rows.push(self.path_row(
-                    t.field_model_path,
-                    model_name(model),
-                    Editing::Model(id),
-                    Icon::Upload,
+                match model {
+                    ModelRef::Named(name) => {
+                        rows.push(self.choice_row(t.model, name, id, ChoiceField::Model, cx))
+                    }
+                    ModelRef::Path(path) => rows.push(self.path_row(
+                        t.field_model_path,
+                        path.display().to_string(),
+                        Editing::Model(id),
+                        Icon::Upload,
+                        cx,
+                        move |this, cx| this.choose_model(id, cx),
+                    )),
+                }
+                rows.push(self.choice_row(
+                    match self.locale {
+                        Locale::En => "Backend",
+                        Locale::Ru => "Движок",
+                    },
+                    engine_label(*engine, self.locale),
+                    id,
+                    ChoiceField::Engine,
                     cx,
-                    move |this, cx| this.choose_model(id, cx),
                 ));
                 rows.push(self.flag_row(
                     t.field_own_model,
@@ -4633,7 +4660,7 @@ impl Workspace {
                     Editing::WriterPath(id),
                     Icon::Folder,
                     cx,
-                    |this, cx| this.choose_output(cx),
+                    move |this, cx| this.choose_writer_path(id, cx),
                 ));
                 rows.push(self.choice_row(
                     t.field_format,
@@ -4732,28 +4759,6 @@ impl Workspace {
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(rgb(theme::MUTED))
             .child(label.to_uppercase())
-            .into_any_element()
-    }
-
-    fn info_row(&self, label: &'static str, value: String) -> AnyElement {
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .child(self.field_label(label))
-            .child(
-                div()
-                    .h(px(30.))
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .px(px(9.))
-                    .rounded(px(12.))
-                    .bg(rgb(theme::FIELD))
-                    .text_sm()
-                    .text_color(rgb(theme::TEXT))
-                    .child(value),
-            )
             .into_any_element()
     }
 
@@ -5157,10 +5162,13 @@ impl Workspace {
         let open = enabled && self.open_choice == Some((id, field));
         let options = self.choice_options(field);
         let current = value.to_string();
+        let start = options
+            .iter()
+            .position(|candidate| candidate == &current)
+            .unwrap_or(0);
         let option_rows = options.iter().enumerate().map(|(index, option)| {
             let option = option.clone();
-            let current = current.clone();
-            let options = options.clone();
+            let steps = (index + options.len() - start) % options.len();
             div()
                 .id(SharedString::from(format!("choice-{id}-{field:?}-{index}")))
                 .px(px(9.))
@@ -5173,15 +5181,18 @@ impl Workspace {
                     theme::FIELD
                 }))
                 .hover(|style| style.bg(rgb(theme::SURFACE_RAISED)))
-                .child(option.clone())
+                .child(div().truncate().child(option.clone()))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    let start = options
-                        .iter()
-                        .position(|candidate| candidate == &current)
-                        .unwrap_or(0);
-                    let steps = (index + options.len() - start) % options.len();
-                    for _ in 0..steps {
-                        this.cycle_choice(id, field, cx);
+                    if field == ChoiceField::Model {
+                        if let Some(node) = this.nodes.iter_mut().find(|node| node.id == id)
+                            && let EditorNode::Upscale { model, .. } = &mut node.node
+                        {
+                            *model = ModelRef::Named(option.clone());
+                        }
+                    } else {
+                        for _ in 0..steps {
+                            this.cycle_choice(id, field, cx);
+                        }
                     }
                     this.open_choice = None;
                     cx.notify();
@@ -5204,19 +5215,32 @@ impl Workspace {
             .overflow_hidden()
             .when(enabled, |this| this.cursor_pointer())
             .opacity(if enabled { 1.0 } else { 0.45 })
-            .child(value.to_string())
-            .child(div().flex_1())
-            .child(div().text_color(rgb(theme::MUTED)).child(icon(
-                if open {
-                    Icon::ChevronUp
-                } else {
-                    Icon::ChevronDown
-                },
-                12.,
-            )));
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate()
+                    .child(value.to_string()),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_color(rgb(theme::MUTED))
+                    .child(icon(
+                        if open {
+                            Icon::ChevronUp
+                        } else {
+                            Icon::ChevronDown
+                        },
+                        12.,
+                    )),
+            );
         if enabled {
             control = control.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.finish_inline_edit(cx);
+                if field == ChoiceField::Model {
+                    this.models = inference::scan_models(&this.models_dir);
+                }
                 this.open_choice = if this.open_choice == Some((id, field)) {
                     None
                 } else {
@@ -5239,7 +5263,9 @@ impl Workspace {
                         .border_1()
                         .border_color(rgb(theme::BORDER))
                         .bg(rgb(theme::FIELD))
-                        .overflow_hidden()
+                        .id(SharedString::from(format!("choice-list-{id}-{field:?}")))
+                        .max_h(px(280.))
+                        .overflow_y_scroll()
                         .children(option_rows),
                 )
             })
@@ -5264,6 +5290,23 @@ impl Workspace {
 
     fn choice_options(&self, field: ChoiceField) -> Vec<String> {
         let values: Vec<&str> = match field {
+            ChoiceField::Model => {
+                let mut names: Vec<_> = stock_model_names()
+                    .into_iter()
+                    .chain(
+                        self.models
+                            .iter()
+                            .filter_map(|path| path.file_stem()?.to_str()),
+                    )
+                    .collect();
+                names.sort_unstable();
+                names.dedup();
+                names
+            }
+            ChoiceField::Engine => ENGINES
+                .iter()
+                .map(|engine| engine_label(*engine, self.locale))
+                .collect(),
             ChoiceField::ReaderMode => vec!["rgb", "gray", "dynamic"],
             ChoiceField::Dtype => vec!["F32", "F16", "BF16"],
             ChoiceField::Tiler => vec!["exact", "no_tiling"],
@@ -5516,8 +5559,8 @@ impl Workspace {
                             .gap(px(8.))
                             .when(narrow, |this| {
                                 this.flex_basis(relative(1.0))
-                                    .flex_grow()
-                                    .flex_shrink()
+                                    .flex_grow(1.)
+                                    .flex_shrink(1.)
                                     .min_w(px(0.))
                             })
                             .child(div().text_sm().text_color(rgb(theme::TEXT)).child(t.preset))
@@ -6170,50 +6213,6 @@ impl Workspace {
         }
         let preflight = self.preflight();
         let busy = self.running.is_some() || self.plugin_pending || self.extracting;
-        let selected_device = match self.settings.device {
-            DeviceChoice::Auto if self.runtime.cuda_libraries => t.device_nvidia,
-            DeviceChoice::Auto => t.device_cpu,
-            DeviceChoice::Nvidia => t.device_nvidia,
-            DeviceChoice::Cpu => t.device_cpu,
-        };
-        let (status_text, status_color) = if !self.runtime.loaded {
-            (
-                format!(
-                    "{}: {}",
-                    t.runtime_missing,
-                    self.runtime.error.as_deref().unwrap_or(t.runtime)
-                ),
-                theme::DANGER,
-            )
-        } else if self.settings.device == DeviceChoice::Nvidia && !self.runtime.cuda_libraries {
-            (
-                format!("{} · {}", selected_device, t.model_missing),
-                theme::WARNING,
-            )
-        } else {
-            (
-                format!("{} · {selected_device}", t.run_local),
-                theme::SUCCESS,
-            )
-        };
-        let source = self
-            .source
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| t.no_image.to_string());
-        let output = self
-            .output
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "—".into());
-        let model = self
-            .nodes
-            .iter()
-            .find_map(|node| match &node.node {
-                EditorNode::Upscale { model, .. } => Some(model_name(model)),
-                _ => None,
-            })
-            .unwrap_or_else(|| t.run_no_model.to_string());
         let mut progress_children = Vec::new();
         if let Some(running) = &self.running {
             let fraction = running.progress_to;
@@ -6294,81 +6293,6 @@ impl Workspace {
             }
             let _ = running;
         }
-        let mut device_buttons = Vec::new();
-        for (choice, label) in [
-            (DeviceChoice::Auto, t.device_auto),
-            (DeviceChoice::Nvidia, t.device_nvidia),
-            (DeviceChoice::Cpu, t.device_cpu),
-        ] {
-            let active = self.settings.device == choice;
-            device_buttons.push(
-                div()
-                    .id(SharedString::from(format!("run-device-{choice:?}")))
-                    .px(px(8.))
-                    .py(px(3.))
-                    .rounded(px(8.))
-                    .cursor_pointer()
-                    .text_size(px(12.))
-                    .bg(rgb(if active {
-                        theme::SURFACE_RAISED
-                    } else {
-                        theme::SURFACE
-                    }))
-                    .border_1()
-                    .border_color(rgb(if active {
-                        theme::BORDER_STRONG
-                    } else {
-                        theme::BORDER
-                    }))
-                    .text_color(rgb(if active { theme::TEXT } else { theme::MUTED }))
-                    .on_click(
-                        cx.listener(move |this, _: &ClickEvent, _, cx| this.set_device(choice, cx)),
-                    )
-                    .child(label)
-                    .into_any_element(),
-            );
-        }
-
-        let model_rows: Vec<AnyElement> = if self.models_open {
-            stock_model_names()
-                .iter()
-                .map(|name| {
-                    let name = *name;
-                    let found = self
-                        .models
-                        .iter()
-                        .any(|path| path.file_stem().is_some_and(|stem| stem == name));
-                    let mut row = div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .text_size(px(12.))
-                        .child(div().flex_1().min_w(px(0.)).child(name.to_string()))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_color(rgb(if found { theme::SUCCESS } else { theme::MUTED }))
-                                .child(if found {
-                                    t.model_available
-                                } else {
-                                    t.model_missing
-                                }),
-                        );
-                    if !found {
-                        row = row.child(self.text_button(
-                            t.install_model,
-                            false,
-                            true,
-                            cx,
-                            move |this, cx| this.install_model(name, cx),
-                        ));
-                    }
-                    row.into_any_element()
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
         let result_controls = self.preview_zoom_controls(cx);
         let source_controls = self.preview_zoom_controls(cx);
         let compare_controls = self.preview_compare_controls(cx);
@@ -6413,23 +6337,21 @@ impl Workspace {
                             } else {
                                 CursorStyle::Arrow
                             })
-                            .on_scroll_wheel(cx.listener(
-                                |this, event: &ScrollWheelEvent, _, cx| {
-                                    let delta = match event.delta {
-                                        ScrollDelta::Pixels(delta) => f32::from(delta.y),
-                                        ScrollDelta::Lines(delta) => delta.y * 24.0,
-                                    };
-                                    let next = (this.preview_zoom * (1.0 + delta * 0.0025))
-                                        .clamp(0.25, 8.0);
-                                    if (next - this.preview_zoom).abs() > 0.001 {
-                                        this.preview_zoom = next;
-                                        if next <= 1.000_1 {
-                                            this.preview_pan = (0.0, 0.0);
-                                        }
-                                        cx.notify();
+                            .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                                let delta = match event.delta {
+                                    ScrollDelta::Pixels(delta) => f32::from(delta.y),
+                                    ScrollDelta::Lines(delta) => delta.y * 24.0,
+                                };
+                                let next =
+                                    (this.preview_zoom * (1.0 + delta * 0.0025)).clamp(0.25, 8.0);
+                                if (next - this.preview_zoom).abs() > 0.001 {
+                                    this.preview_zoom = next;
+                                    if next <= 1.000_1 {
+                                        this.preview_pan = (0.0, 0.0);
                                     }
-                                },
-                            ))
+                                    cx.notify();
+                                }
+                            }))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, event: &MouseDownEvent, _, _| {
@@ -6474,11 +6396,10 @@ impl Workspace {
                             .text_size(px(12.))
                             .text_color(rgb(theme::MUTED))
                             .child(format!(
-                                "{}×{} · {} · {} · {:.1}s",
+                                "{}×{} · {} · {:.1}s",
                                 width,
                                 height,
                                 result.device,
-                                result.path.display(),
                                 result.elapsed.as_secs_f32()
                             )),
                     )
@@ -6511,69 +6432,13 @@ impl Workspace {
                             .child(format!("{width}×{height}")),
                     )
                     .into_any_element(),
-                None => div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .h(px(160.))
-                    .rounded(px(12.))
-                    .bg(rgb(theme::SUNKEN))
-                    .text_size(px(12.))
-                    .text_color(rgb(theme::MUTED))
-                    .child(t.preview_empty)
-                    .into_any_element(),
+                None => div().into_any_element(),
             },
         };
         div()
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .text_color(rgb(theme::MUTED))
-                    .child(t.run_local),
-            )
-            .child(
-                div()
-                    .h(px(32.))
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .px(px(10.))
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(rgb(theme::BORDER))
-                    .bg(rgb(theme::FIELD))
-                    .child(
-                        div()
-                            .size(px(7.))
-                            .flex_shrink_0()
-                            .rounded_full()
-                            .bg(rgb(status_color)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .overflow_hidden()
-                            .text_size(px(13.))
-                            .child(status_text),
-                    )
-                    .child(
-                        div()
-                            .id("run-runtime-refresh")
-                            .flex_shrink_0()
-                            .cursor_pointer()
-                            .text_color(rgb(theme::MUTED))
-                            .hover(|style| style.text_color(rgb(theme::TEXT)))
-                            .child(icon(Icon::Refresh, 14.))
-                            .on_click(
-                                cx.listener(|this, _: &ClickEvent, _, cx| this.refresh_runtime(cx)),
-                            ),
-                    ),
-            )
             .child(
                 div()
                     .flex()
@@ -6586,14 +6451,6 @@ impl Workspace {
                         !busy && !self.extracting,
                         cx,
                         |this, cx| this.start_run(cx),
-                    ))
-                    .child(self.run_action_button(
-                        Some(Icon::Refresh),
-                        t.run_resume,
-                        false,
-                        false,
-                        cx,
-                        |_, _| {},
                     ))
                     .child(self.run_action_button(
                         Some(Icon::Stop),
@@ -6699,87 +6556,6 @@ impl Workspace {
                         ),
                 )
             })
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .pt(px(4.))
-                    .border_t_1()
-                    .border_color(rgb(theme::BORDER))
-                    .child(self.info_row(t.field_path, source))
-                    .child(self.info_row(t.field_path, output))
-                    .child(self.info_row(t.model, model))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(rgb(theme::MUTED))
-                                    .child(t.device),
-                            )
-                            .children(device_buttons),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .overflow_hidden()
-                                    .text_size(px(12.))
-                                    .text_color(rgb(theme::MUTED))
-                                    .child(format!(
-                                        "{} · {} {}",
-                                        self.models_dir.display(),
-                                        self.models.len(),
-                                        match self.locale {
-                                            Locale::En => "models",
-                                            Locale::Ru => "моделей",
-                                        }
-                                    )),
-                            )
-                            .child(self.text_button(
-                                t.open_models_folder,
-                                false,
-                                true,
-                                cx,
-                                |this, cx| this.reveal_models(cx),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .id("models-disclosure")
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .text_size(px(13.))
-                            .text_color(rgb(theme::MUTED))
-                            .cursor_pointer()
-                            .child(icon(
-                                if self.models_open {
-                                    Icon::ChevronDown
-                                } else {
-                                    Icon::ChevronRight
-                                },
-                                14.,
-                            ))
-                            .child(t.model_catalogue)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.models_open = !this.models_open;
-                                cx.notify();
-                            })),
-                    )
-                    .when(!model_rows.is_empty(), |this| {
-                        this.child(div().flex().flex_col().gap(px(4.)).children(model_rows))
-                    }),
-            )
             .child(preview)
             .into_any_element()
     }
@@ -7602,62 +7378,6 @@ impl Workspace {
         cx.notify();
     }
 
-    fn refresh_runtime(&mut self, cx: &mut Context<Self>) {
-        self.runtime = inference::runtime_status();
-        self.models = inference::scan_models(&self.models_dir);
-        self.notice = None;
-        cx.notify();
-    }
-
-    fn set_device(&mut self, device: DeviceChoice, cx: &mut Context<Self>) {
-        self.settings.device = device;
-        self.save_settings();
-        cx.notify();
-    }
-
-    fn install_model(&mut self, name: &str, cx: &mut Context<Self>) {
-        let Some(source) = super::pick_model_file(self.t().install_model) else {
-            return;
-        };
-        let target = self.models_dir.join(format!("{name}.onnx"));
-        let result = (|| -> Result<(), String> {
-            std::fs::create_dir_all(&self.models_dir).map_err(|error| error.to_string())?;
-            let temp = crate::fsutil::temp_path(&target);
-            std::fs::copy(&source, &temp)
-                .map_err(|error| error.to_string())
-                .and_then(|_| {
-                    crate::fsutil::replace_file(&temp, &target).map_err(|error| error.to_string())
-                })
-                .inspect_err(|_| {
-                    let _ = std::fs::remove_file(&temp);
-                })
-        })();
-        match result {
-            Ok(()) => {
-                self.models = inference::scan_models(&self.models_dir);
-                self.notice = Some(format!("{} {}", self.t().model_available, target.display()));
-            }
-            Err(error) => {
-                self.notice = Some(format!("{}: {error}", self.t().model_missing));
-            }
-        }
-        cx.notify();
-    }
-
-    fn reveal_models(&mut self, cx: &mut Context<Self>) {
-        if self.models_dir.exists() {
-            #[cfg(windows)]
-            {
-                let _ = std::process::Command::new("explorer")
-                    .arg(&self.models_dir)
-                    .spawn();
-            }
-            self.notice = Some(self.models_dir.display().to_string());
-        }
-        self.models = inference::scan_models(&self.models_dir);
-        cx.notify();
-    }
-
     fn save_settings(&mut self) {
         if let Err(error) = settings::save_to(&settings::settings_path(), &self.settings) {
             self.settings_error = Some(error);
@@ -8301,6 +8021,7 @@ fn reader_node() -> EditorNode {
 fn upscale_node() -> EditorNode {
     EditorNode::Upscale {
         model: ModelRef::Named("4x_wtp_MangaScale_GfisrV2".into()),
+        engine: EngineChoice::Auto,
         dtype: "F32".into(),
         tiler: Tiler::Exact,
         exact_tiler_size: 896,
@@ -8385,6 +8106,25 @@ fn writer_node() -> EditorNode {
     }
 }
 
+const ENGINES: [EngineChoice; 4] = [
+    EngineChoice::Auto,
+    EngineChoice::OnnxCuda,
+    EngineChoice::OnnxCpu,
+    EngineChoice::PyTorchCuda,
+];
+
+fn engine_label(engine: EngineChoice, locale: Locale) -> &'static str {
+    match engine {
+        EngineChoice::Auto => match locale {
+            Locale::En => "Automatic",
+            Locale::Ru => "Авто",
+        },
+        EngineChoice::OnnxCuda => "ONNX / CUDA",
+        EngineChoice::OnnxCpu => "ONNX / CPU",
+        EngineChoice::PyTorchCuda => "PyTorch / CUDA",
+    }
+}
+
 fn stock_model_names() -> [&'static str; 7] {
     [
         "2x_MangaScaleV3",
@@ -8411,6 +8151,37 @@ fn resolve_model(model: &ModelRef, models_dir: &Path) -> Option<PathBuf> {
             path.is_file().then_some(path)
         }
         ModelRef::Path(path) => path.is_file().then(|| path.clone()),
+    }
+}
+
+fn writer_output(nodes: &[EditorPipelineNode]) -> Option<PathBuf> {
+    nodes.iter().filter(|node| node.enabled).find_map(|node| {
+        if let EditorNode::Writer { path, folder, .. } = &node.node {
+            writer_directory(path.as_deref(), *folder)
+        } else {
+            None
+        }
+    })
+}
+
+fn writer_directory(path: Option<&Path>, folder: bool) -> Option<PathBuf> {
+    let path = path?;
+    if folder {
+        Some(path.to_path_buf())
+    } else {
+        path.parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+    }
+}
+
+fn engine_model_path(model: &ModelRef, models_dir: &Path, engine: EngineChoice) -> Option<PathBuf> {
+    if engine != EngineChoice::PyTorchCuda {
+        return resolve_model(model, models_dir);
+    }
+    match model {
+        ModelRef::Named(name) => Some(models_dir.join(format!("{name}.onnx"))),
+        ModelRef::Path(path) => Some(path.clone()),
     }
 }
 
@@ -8467,11 +8238,12 @@ fn run_files(
     mode: String,
     model: PathBuf,
     device: DeviceChoice,
+    engine: EngineChoice,
     locale: Locale,
     cancel: Arc<AtomicBool>,
 ) {
     let started = Instant::now();
-    let mut backend = match inference::Upscaler::open(&model, device) {
+    let mut backend = match inference::Upscaler::open_with_engine(&model, device, engine) {
         Ok(backend) => backend,
         Err(error) => {
             let _ = sender.send(JobEvent::Failed(i18n::open_error_text(locale, &error)));
@@ -8479,12 +8251,25 @@ fn run_files(
         }
     };
     let _ = sender.send(JobEvent::Device(backend.device_label().to_string()));
+    if files.len() > 1
+        && nodes.iter().any(|node| {
+            node.enabled && matches!(node.node, EditorNode::Writer { folder: false, .. })
+        })
+    {
+        let message = match locale {
+            Locale::En => "Choose a folder writer for multiple images.",
+            Locale::Ru => "Для нескольких изображений выберите запись в папку.",
+        };
+        let _ = sender.send(JobEvent::Failed(message.to_string()));
+        return;
+    }
     let clean_before = nodes.iter().any(|node| {
         node.enabled
             && matches!(
                 &node.node,
                 EditorNode::Writer {
                     clean_before: true,
+                    folder: true,
                     ..
                 }
             )
@@ -8493,14 +8278,19 @@ fn run_files(
         let _ = sender.send(JobEvent::Failed(error));
         return;
     }
-    let writer_format = nodes
+    let (writer_format, writer_file) = nodes
         .iter()
         .filter(|node| node.enabled)
         .find_map(|node| match &node.node {
-            EditorNode::Writer { format, .. } => Some(*format),
+            EditorNode::Writer {
+                format,
+                path,
+                folder,
+                ..
+            } => Some((*format, path.as_ref().filter(|_| !folder))),
             _ => None,
         })
-        .unwrap_or(OutputFormat::Png);
+        .unwrap_or((OutputFormat::Png, None));
     let total = files.len();
     let mut succeeded = 0;
     let mut failed = 0;
@@ -8545,7 +8335,9 @@ fn run_files(
             });
             continue;
         }
-        let mut target = output.join(relative);
+        let mut target = writer_file
+            .cloned()
+            .unwrap_or_else(|| output.join(relative));
         target.set_extension(match writer_format {
             OutputFormat::Png => "png",
             OutputFormat::Jpeg => "jpeg",
@@ -8943,10 +8735,30 @@ fn run_worker_plugin(
 }
 
 #[cfg(test)]
-mod archive_tests {
+mod tests {
     use super::*;
     use std::io::Write;
     use zip::write::SimpleFileOptions;
+
+    #[test]
+    fn output_comes_from_the_enabled_writer() {
+        let mut disabled = EditorPipelineNode::new(1, writer_node());
+        let mut enabled = EditorPipelineNode::new(2, writer_node());
+        let EditorNode::Writer { path, .. } = &mut disabled.node else {
+            unreachable!()
+        };
+        *path = Some(PathBuf::from("other"));
+        disabled.enabled = false;
+        let EditorNode::Writer { path, folder, .. } = &mut enabled.node else {
+            unreachable!()
+        };
+        *path = Some(PathBuf::from("output").join("page.png"));
+        *folder = false;
+        assert_eq!(
+            writer_output(&[disabled, enabled]),
+            Some(PathBuf::from("output"))
+        );
+    }
 
     fn temp_root(label: &str) -> PathBuf {
         let stamp = SystemTime::now()

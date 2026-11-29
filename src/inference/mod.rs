@@ -36,6 +36,17 @@ pub enum DeviceChoice {
     Cpu,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineChoice {
+    #[default]
+    Auto,
+    OnnxCuda,
+    OnnxCpu,
+    #[serde(rename = "pytorch_cuda")]
+    PyTorchCuda,
+}
+
 #[derive(Clone, Debug)]
 pub enum RuntimeError {
     MissingDll(PathBuf),
@@ -312,13 +323,35 @@ pub struct Upscaler {
 
 impl Upscaler {
     pub fn open(path: &Path, choice: DeviceChoice) -> Result<Self, OpenError> {
-        if let Some(reference) = reference::ReferenceUpscaler::open_if_enabled(path, choice)? {
+        Self::open_with_engine(path, choice, EngineChoice::Auto)
+    }
+
+    pub fn open_with_engine(
+        path: &Path,
+        preference: DeviceChoice,
+        engine: EngineChoice,
+    ) -> Result<Self, OpenError> {
+        let device = match engine {
+            EngineChoice::Auto => preference,
+            EngineChoice::OnnxCuda | EngineChoice::PyTorchCuda => DeviceChoice::Nvidia,
+            EngineChoice::OnnxCpu => DeviceChoice::Cpu,
+        };
+        if matches!(engine, EngineChoice::Auto | EngineChoice::PyTorchCuda)
+            && let Some(reference) = reference::ReferenceUpscaler::open_if_enabled(path, device)?
+        {
             return Ok(Self {
                 backend: Backend::Reference(reference),
             });
         }
+        if engine == EngineChoice::PyTorchCuda {
+            return Err(OpenError::Session {
+                device,
+                detail: "PyTorch CUDA requires the optional GFISR runtime and checkpoint."
+                    .to_string(),
+            });
+        }
         Ok(Self {
-            backend: Backend::Onnx(OnnxUpscaler::open(path, choice)?),
+            backend: Backend::Onnx(OnnxUpscaler::open(path, device)?),
         })
     }
 }
