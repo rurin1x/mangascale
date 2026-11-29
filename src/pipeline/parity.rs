@@ -572,7 +572,7 @@ pub fn nodes_from_json(text: &str) -> Result<Vec<EditorPipelineNode>, String> {
             "resize" => {
                 let width = integer("width");
                 let height = integer("height");
-                let percent = number("percent");
+                let percent = number("percent").map(percent_points);
                 let resize_type = string("resize_type").unwrap_or_else(|| {
                     match (width.is_some(), height.is_some(), percent.is_some()) {
                         (true, false, _) => "width".to_string(),
@@ -876,7 +876,7 @@ pub fn nodes_json(nodes: &[EditorPipelineNode]) -> String {
                         options.insert("height".into(), (*value).into());
                     }
                     if let Some(value) = percent {
-                        options.insert("percent".into(), (*value).into());
+                        options.insert("percent".into(), (*value / 100.0).into());
                     }
                     options.insert("filter".into(), filter.wire().into());
                     options.insert("spread".into(), (*spread).into());
@@ -1360,6 +1360,16 @@ pub fn run(
     })
 }
 
+/// Accept both a fraction (0.5) and editor points (50) for a resize percent.
+fn percent_points(value: f32) -> f32 {
+    let points = if (0.01..=8.0).contains(&value) {
+        value * 100.0
+    } else {
+        value
+    };
+    points.clamp(0.0, 800.0)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resize_target(
     src_w: u32,
@@ -1399,7 +1409,7 @@ fn resize_target(
             height.ok_or_else(invalid)?.max(1),
         )),
         "percent" => {
-            let p = percent.ok_or_else(invalid)?;
+            let p = percent.ok_or_else(invalid)? / 100.0;
             Ok((
                 ((src_w as f64 * f64::from(p)) as u32).max(1),
                 ((src_h as f64 * f64::from(p)) as u32).max(1),
@@ -1792,5 +1802,21 @@ mod tests {
                 ..
             }
         ));
+    }
+    #[test]
+    fn percent_resize_uses_percentage_points_and_exports_a_fraction() {
+        assert_eq!(
+            resize_target(100, 50, "percent", None, None, Some(50.0), false, 2800).unwrap(),
+            (50, 25)
+        );
+        let nodes = nodes_from_json(
+            r#"[{"type":"resize","options":{"resize_type":"percent","percent":0.5,"filter":"catmullrom","spread":false,"spread_size":2800}}]"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            &nodes[0].node,
+            EditorNode::Resize { percent: Some(value), .. } if (*value - 50.0).abs() < f32::EPSILON
+        ));
+        assert!(nodes_json(&nodes).contains("\"percent\": 0.5"));
     }
 }
