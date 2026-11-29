@@ -1,9 +1,9 @@
 # Reference compatibility
 
 MangaScale reads two things written by the reference project: pipeline presets
-and plugin manifests. This page records what is actually exercised and what a
-plugin host would still need. It is not a compatibility claim: a manifest that
-parses is classified, not executed.
+and plugin manifests. This page records what is actually exercised and what
+still needs an external host. A worker plugin is installed and executed; a page
+plugin is classified and refused until a browser host exists.
 
 ## Presets
 
@@ -15,14 +15,14 @@ and field.
 | Reference node            | Status                                                   |
 | ------------------------- | -------------------------------------------------------- |
 | `file_reader`             | Supported; `rgb`/`gray`/`dynamic`, one image              |
-| `folder_reader` (`rgb`)   | Supported; ordered queue with optional recursion         |
-| `upscale` (`F32`, `exact`/`no_tiling`) | Supported; `max` maps to the same whole-image mode; model names resolve to an installed `.onnx` |
-| `resize` (`percent`)      | Supported                                                |
+| `folder_reader`           | Supported; ordered queue with optional recursion and `${path}.zip` extraction |
+| `upscale`                 | Supported with FP32; `exact` and `no_tiling`; `max` is accepted as the same whole-image mode; target scale may downscale within the model's native scale |
+| `resize`                  | Supported; width, height, absolute and percent modes; every reference filter and DPID mode |
 | `file_writer`             | Supported; PNG/JPEG, written via a temp file             |
-| `folder_writer`           | Supported; collision-safe names, PNG/JPEG                |
-| `level`, `cvt_color`, `sharp`, `halftone`, `noise`, `hyst_norm` | Not supported; reported per node and kept at their original position |
-| `unarchive` preprocess (`${path}.zip`) | ZIP only; extracted below the reader path  |
-| `dtype` other than `F32`, `target_scale` | Rejected with an actionable error   |
+| `folder_writer`           | Supported; collision-safe names, PNG/JPEG; PSD options round-trip but PSD composition is refused |
+| `level`, `cvt_color`, `sharp`, `screentone`, `noise`, `hyst_norm` | Supported; screentone grey/rgb/hsv/cmyk modes use the PEPELINE matrices |
+| `dtype` other than `F32`  | Rejected with an actionable error                        |
+| Unknown node or option    | Refused per node, keeping its original position in the editor |
 
 Two fixtures drive the tests: `tests/fixtures/preset-file-pipeline.json` (the
 runner's own node shape) and `tests/fixtures/preset-malformed.json` (a missing
@@ -49,11 +49,14 @@ optional `requires`, and the `page`/`worker` sandbox. The rules mirror
 `src/lib/plugins/manifest.ts`, including "a worker plugin may only ask for
 `pipeline`".
 
-The Plugins pane's "Check plugin…" button reads a manifest (up to 64 KiB) and
-shows the verdict and the required host without running code. "Apply plugin…"
-executes a worker manifest through the optional host and imports the returned
-config into the native editor; the run that follows uses the transformed paths. Both unmodified
-example manifests in `tests/fixtures/plugins/` pass the reader:
+The Plugins pane accepts a local `plugin.json` (up to 64 KiB), reads its
+metadata, shows every requested capability and installs only the capabilities
+the user leaves granted. Installation copies the checked bundle into the app
+configuration folder, so later runs use the installed bytes rather than the
+folder the user picked. An installed worker plugin whose pipeline grant remains
+enabled is applied automatically before every run; the transformed config is
+validated before the pipeline starts. Both unmodified example manifests in
+`tests/fixtures/plugins/` pass the reader:
 
 | Example                   | Sandbox | Capabilities                     | Execution requirement |
 | ------------------------- | ------- | -------------------------------- | --------------------- |
@@ -86,11 +89,12 @@ From `docs/PLUGINS.en.md` and `src/lib/plugins/runtime.ts`:
 ### Worker plugin host (implemented, optional)
 
 `compat-host/run.mjs` is a dependency-free Node 22+ host. The base GPUI package
-does not include Node or this file; Settings → “Apply plugin…” finds it through
+does not include Node or this host. It is found through
 `MANGASCALE_PLUGIN_HOST`, `plugin-host/run.mjs`, or `compat-host/run.mjs` next to
-the working directory. The app spawns it as a separate process with Node's
-permission model (`--experimental-permission --allow-worker`, read access only
-to the plugin directory, host directory and a private temp directory).
+the executable or working directory. The app spawns it as a separate process
+with Node's permission model (`--experimental-permission --allow-worker`, read
+access only to the plugin directory, host directory and a private temp
+directory).
 
 The host checks the 64 KiB manifest, API 2, `sandbox: worker`, the `pipeline`
 capability, entry containment and the 1 MiB entry limit, and verifies
@@ -105,18 +109,19 @@ worker with only:
 
 `api.onDispose` is not exposed by this first host; the tested example does not
 use it. Activation has a 5 s limit and `beforeRun` 10 s. The only data crossing the
-boundary is the run config; the returned config is written back and imported by
-the editor. “Apply plugin…” runs the hook on the current preset immediately; the
-reference editor invokes it automatically just before a run. The native editor
-therefore applies the same transformation explicitly before the next run.
+boundary is the run config; the returned config is validated and used for the
+run that triggered the hook, matching the reference's automatic `beforeRun`
+point. The editor never executes a worker plugin outside a run.
 
-Live check: the editor's Plugins pane applied the unmodified
-`writer-suffix.js` example from `examples/writer-suffix`; it logged
-`ready (v1.0.0)` and rewrote the `folder_writer` output path with
-`-sandboxed`. The following CUDA run wrote `one-out-sandboxed/one.png` at
-2000×2000 and left the plain output folder unchanged. The same check also runs
-headlessly with `node compat-host/run.mjs <manifest> <config-in> <config-out>`. This exercises `api.log`, `api.version` and `pipeline.beforeRun`; no DOM,
-Worker Web API, storage, network or node registration was used.
+Live check: an installed copy of the unmodified `writer-suffix.js` example from
+`examples/writer-suffix` logged `ready (v1.0.0)` and rewrote the `folder_writer`
+output path with `-sandboxed`. The following CUDA run wrote
+`plugin-run-out-sandboxed/synthetic-manga.png` at 2800×1960 and left the plain
+output folder absent. The same check also runs headlessly with
+`node compat-host/run.mjs <manifest> <config-in> <config-out>`. This exercises
+`api.log`, `api.version`, `pipeline.beforeRun`, manifest/entry limits and the
+filesystem permission allow-list; no DOM, Worker Web API, storage, network or
+node registration was used.
 
 The host is a compatibility boundary, not a hard security sandbox. Node's
 permission model limits the filesystem paths the child process may read or
@@ -161,9 +166,10 @@ today.
 
 ## Honest limits
 
-- ZIP extraction runs synchronously before a batch and accepts `${path}.zip`;
-  tar/7z/rar archives are not decoded. PSD postprocessing options round-trip but
-  composition is not implemented.
+- ZIP extraction runs on a background task before a batch and accepts
+  `${path}.zip`; it stages into a private folder and merges only after the
+  archive validates. tar/7z/rar archives are not decoded. PSD postprocessing
+  options round-trip but composition is not implemented.
 - Folder batches are sequential; one image is decoded at a time and queue
   entries are processed in sorted path order. PNG and JPEG only. Output names
   are reserved at scan time; a batch item fails rather than replacing a file
@@ -173,15 +179,17 @@ today.
 - Three-channel models only; FP32 only; the model defines the scale. Reader
   modes `rgb`, `gray` and `dynamic` are preserved. `gray` converts with BT.709
   luma to neutral RGB before a three-channel model; a one-channel checkpoint is
-  not supported. Two architectures and both 2x and 4x scales were verified end
-  to end; other graphs need their own operator-export and output check.
+  not supported. The nine local catalogue ONNX files load and run on CUDA at
+  64×64; the four stock presets were compared with PyTorch, and other graphs
+  still need their own operator-export and output check. The DAT export is FP32
+  despite its BF16 filename and rejects inputs larger than 64×64.
 - Exact and whole-image tiling; fixed 32 px overlap. Source images are checked
   from their header and both sources and results larger than 40 MP are refused
   before an image buffer is allocated.
 - Manifest files are read up to 64 KiB, plugin entries up to 1 MiB and presets up
   to 4 MiB; larger files are refused instead of parsed.
 - The runtime folder, Node plugin host and GPU libraries are looked up on each
-  run/apply, so an installation after launch is used without restarting.
+  run, so an installation after launch is used without restarting.
 - Windows is the only measured platform. The runtime folder is portable in
   layout. A Linux build in WSL failed in the upstream GPUI dependency chain:
   `xattr 0.2.3` does not compile with the locked `libc` because `ENOATTR` is
