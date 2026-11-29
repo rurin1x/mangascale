@@ -2813,7 +2813,7 @@ impl Workspace {
             let file = format!("{} / {}", running.file.max(1), running.total);
             progress.push(self.info_row(t.files_label, file));
             progress
-                .push(self.info_row(t.run, stage_label(running.stage, self.locale).to_string()));
+                .push(self.info_row(t.stage, stage_label(running.stage, self.locale).to_string()));
             progress.push(self.info_row(t.succeeded_label, running.succeeded.to_string()));
             progress.push(self.info_row(t.failed_label, running.failed.to_string()));
             if let Some(device) = &running.device {
