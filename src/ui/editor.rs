@@ -433,6 +433,7 @@ struct Workspace {
     focus: FocusHandle,
     editing: Option<Editing>,
     edit_buffer: String,
+    edit_caret: usize,
     nodes: Vec<EditorPipelineNode>,
     next_id: u64,
     selected: Option<u64>,
@@ -549,6 +550,7 @@ impl Workspace {
             focus: cx.focus_handle(),
             editing: None,
             edit_buffer: String::new(),
+            edit_caret: 0,
             nodes,
             next_id: 20,
             selected,
@@ -652,6 +654,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.editing = Some(editing);
+        self.edit_caret = value.chars().count();
         self.edit_buffer = value;
         window.focus(&self.focus);
         cx.notify();
@@ -667,6 +670,69 @@ impl Workspace {
         if let Some(value) = self.value_for(&editing) {
             self.edit_value(editing, value, window, cx);
         }
+    }
+
+    fn edit_text(&self) -> String {
+        let mut chars = self.edit_buffer.chars();
+        let before: String = chars.by_ref().take(self.edit_caret).collect();
+        let after: String = chars.collect();
+        format!("{before}│{after}")
+    }
+
+    fn insert_edit(&mut self, text: &str) {
+        if matches!(self.editing.as_ref(), Some(Editing::Number(..)))
+            && !text
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+'))
+        {
+            return;
+        }
+        let byte = self
+            .edit_buffer
+            .char_indices()
+            .nth(self.edit_caret)
+            .map(|(index, _)| index)
+            .unwrap_or(self.edit_buffer.len());
+        self.edit_buffer.insert_str(byte, text);
+        self.edit_caret += text.chars().count();
+    }
+
+    fn delete_edit_back(&mut self) {
+        if self.edit_caret == 0 {
+            return;
+        }
+        self.edit_caret -= 1;
+        let start = self
+            .edit_buffer
+            .char_indices()
+            .nth(self.edit_caret)
+            .map(|(index, _)| index)
+            .unwrap_or(self.edit_buffer.len());
+        let end = self
+            .edit_buffer
+            .char_indices()
+            .nth(self.edit_caret + 1)
+            .map(|(index, _)| index)
+            .unwrap_or(self.edit_buffer.len());
+        self.edit_buffer.replace_range(start..end, "");
+    }
+
+    fn delete_edit_forward(&mut self) {
+        let start = self
+            .edit_buffer
+            .char_indices()
+            .nth(self.edit_caret)
+            .map(|(index, _)| index);
+        let Some(start) = start else {
+            return;
+        };
+        let end = self
+            .edit_buffer
+            .char_indices()
+            .nth(self.edit_caret + 1)
+            .map(|(index, _)| index)
+            .unwrap_or(self.edit_buffer.len());
+        self.edit_buffer.replace_range(start..end, "");
     }
 
     fn value_for(&self, editing: &Editing) -> Option<String> {
@@ -737,23 +803,41 @@ impl Workspace {
         let code = matches!(self.editing.as_ref(), Some(Editing::Code));
         let add_search = matches!(self.editing.as_ref(), Some(Editing::AddSearch));
         let swap_search = matches!(self.editing.as_ref(), Some(Editing::SwapSearch));
+        let ctrl = event.keystroke.modifiers.control;
+        let total = self.edit_buffer.chars().count();
         match event.keystroke.key.as_str() {
-            "v" if event.keystroke.modifiers.control => {
+            "v" if ctrl => {
                 if let Some(item) = cx.read_from_clipboard()
                     && let Some(text) = item.text()
                 {
-                    if matches!(self.editing.as_ref(), Some(Editing::Number(..))) {
-                        if text
-                            .chars()
-                            .all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+'))
-                        {
-                            self.edit_buffer.push_str(&text);
-                        }
-                    } else {
-                        self.edit_buffer.push_str(&text);
-                    }
+                    self.insert_edit(&text);
                     cx.notify();
                 }
+            }
+            "c" if ctrl => {
+                cx.write_to_clipboard(ClipboardItem::new_string(self.edit_buffer.clone()));
+            }
+            "x" if ctrl => {
+                cx.write_to_clipboard(ClipboardItem::new_string(self.edit_buffer.clone()));
+                self.edit_buffer.clear();
+                self.edit_caret = 0;
+                cx.notify();
+            }
+            "left" => {
+                self.edit_caret = self.edit_caret.saturating_sub(1);
+                cx.notify();
+            }
+            "right" => {
+                self.edit_caret = (self.edit_caret + 1).min(total);
+                cx.notify();
+            }
+            "home" => {
+                self.edit_caret = 0;
+                cx.notify();
+            }
+            "end" => {
+                self.edit_caret = total;
+                cx.notify();
             }
             "enter" if add_search => self.add_first_match(cx),
             "enter" if swap_search => self.swap_first_match(cx),
@@ -765,18 +849,23 @@ impl Workspace {
             "escape" => {
                 self.editing = None;
                 self.edit_buffer.clear();
+                self.edit_caret = 0;
                 cx.notify();
             }
             "backspace" => {
-                self.edit_buffer.pop();
+                self.delete_edit_back();
+                cx.notify();
+            }
+            "delete" => {
+                self.delete_edit_forward();
                 cx.notify();
             }
             "enter" if code => {
-                self.edit_buffer.push('\n');
+                self.insert_edit("\n");
                 cx.notify();
             }
             key => {
-                if !event.keystroke.modifiers.control
+                if !ctrl
                     && !event.keystroke.modifiers.alt
                     && let Some(text) = event
                         .keystroke
@@ -784,16 +873,7 @@ impl Workspace {
                         .as_ref()
                         .or((key.len() == 1).then_some(&event.keystroke.key.to_string()))
                 {
-                    if matches!(self.editing.as_ref(), Some(Editing::Number(..))) {
-                        if text
-                            .chars()
-                            .all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+'))
-                        {
-                            self.edit_buffer.push_str(text);
-                        }
-                    } else {
-                        self.edit_buffer.push_str(text);
-                    }
+                    self.insert_edit(text);
                     cx.notify();
                 }
             }
@@ -814,6 +894,7 @@ impl Workspace {
         ) {
             self.editing = None;
             self.edit_buffer.clear();
+            self.edit_caret = 0;
         }
         self.swap_filter.clear();
     }
@@ -830,6 +911,7 @@ impl Workspace {
             return;
         };
         let text = std::mem::take(&mut self.edit_buffer);
+        self.edit_caret = 0;
         match editing {
             Editing::AddSearch => {
                 self.add_filter = text;
@@ -2883,6 +2965,7 @@ impl Workspace {
                             if opening {
                                 this.add_filter.clear();
                                 this.edit_buffer.clear();
+                                this.edit_caret = 0;
                                 this.editing = Some(Editing::AddSearch);
                                 window.focus(&this.focus);
                             }
@@ -2967,7 +3050,7 @@ impl Workspace {
                                     if self.edit_buffer.is_empty() {
                                         format!("{}│", t.search_node)
                                     } else {
-                                        format!("{}│", self.edit_buffer)
+                                        self.edit_text()
                                     }
                                 } else if self.add_filter.is_empty() {
                                     t.search_node.to_string()
@@ -3325,7 +3408,7 @@ impl Workspace {
             if self.edit_buffer.is_empty() {
                 format!("{}│", t.search_node)
             } else {
-                format!("{}│", self.edit_buffer)
+                self.edit_text()
             }
         } else if swap_query.is_empty() {
             t.search_node.to_string()
@@ -3488,7 +3571,7 @@ impl Workspace {
                             .flex_1()
                             .child(div().text_size(px(15.)).line_height(px(22.)).child(
                                 if self.editing == Some(Editing::Name(id)) {
-                                    format!("{}│", self.edit_buffer)
+                                    self.edit_text()
                                 } else {
                                     label
                                 },
@@ -4650,11 +4733,7 @@ impl Workspace {
                             .overflow_hidden()
                             .cursor_text()
                             .text_color(rgb(if empty { theme::MUTED } else { theme::TEXT }))
-                            .child(if active {
-                                format!("{}│", self.edit_buffer)
-                            } else {
-                                value
-                            })
+                            .child(if active { self.edit_text() } else { value })
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 let editing = editing.clone();
                                 this.begin_edit(editing, window, cx);
@@ -4715,11 +4794,7 @@ impl Workspace {
                         .px(px(8.))
                         .text_sm()
                         .cursor_text()
-                        .child(if active {
-                            format!("{}│", self.edit_buffer)
-                        } else {
-                            value
-                        })
+                        .child(if active { self.edit_text() } else { value })
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             this.begin_edit(Editing::Number(id, field), window, cx);
                         })),
@@ -5256,7 +5331,7 @@ impl Workspace {
         let t = self.t();
         let editing = matches!(self.editing, Some(Editing::Code));
         let text = if editing {
-            format!("{}│", self.edit_buffer)
+            self.edit_text()
         } else {
             parity::config_json(&self.nodes)
         };
@@ -5387,6 +5462,7 @@ impl Workspace {
                                     cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.editing = None;
                                         this.edit_buffer.clear();
+                                        this.edit_caret = 0;
                                         cx.notify();
                                     }),
                                 ))
@@ -5553,7 +5629,7 @@ impl Workspace {
         }
         let editing_name = matches!(self.editing, Some(Editing::PresetName));
         let name_text = if editing_name {
-            format!("{}│", self.edit_buffer)
+            self.edit_text()
         } else if self.preset_name.is_empty() {
             t.preset_name_placeholder.to_string()
         } else {
