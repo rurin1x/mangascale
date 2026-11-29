@@ -566,3 +566,430 @@ mod tests {
         );
     }
 }
+
+/// Reference `pepe_hyst.monochrome` port: builds per-channel histograms,
+/// finds dominant neutral peaks and stretches the channels to a Rec.601 luma.
+/// Non-neutral images pass through unchanged.
+pub fn hyst_norm(
+    frame: &mut Frame,
+    blur_n: u32,
+    window_radius: u32,
+    min_prominence: f32,
+    min_distance: u32,
+    percentage: f32,
+) {
+    let width = frame.width;
+    let height = frame.height;
+    let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
+    for index in 0..frame.pixel_count() {
+        let [r, g, b] = frame.rgb_at(index);
+        rgb.extend_from_slice(&[r, g, b]);
+    }
+    let pixel_count = width as usize * height as usize;
+    let mut hists = [[0usize; 256]; 3];
+    for pixel in rgb.as_chunks::<3>().0 {
+        for channel in 0..3 {
+            hists[channel][pixel[channel] as usize] += 1;
+        }
+    }
+    for hist in &mut hists {
+        for _ in 0..blur_n {
+            let previous = *hist;
+            for index in 0usize..256 {
+                let low = previous[index.saturating_sub(1)];
+                let mid = previous[index];
+                let high = previous[(index + 1).min(255)];
+                hist[index] = low / 4 + mid / 2 + high / 4;
+            }
+        }
+    }
+    let minimum = ((pixel_count as f64 * f64::from(min_prominence) / 100.0) as usize).max(1);
+    let radius = window_radius as usize;
+    let distance = min_distance as usize;
+    let peaks: Vec<Vec<Peak>> = hists
+        .iter()
+        .map(|hist| detect_peaks(hist, radius, minimum, distance))
+        .collect();
+    if peaks
+        .iter()
+        .any(|channel| channel.is_empty() || channel.len() >= 3)
+    {
+        return;
+    }
+    let low = [peaks[0][0], peaks[1][0], peaks[2][0]];
+    let high = [
+        *peaks[0].get(1).unwrap_or(&peaks[0][0]),
+        *peaks[1].get(1).unwrap_or(&peaks[1][0]),
+        *peaks[2].get(1).unwrap_or(&peaks[2][0]),
+    ];
+    let neutral = [&low, &high]
+        .iter()
+        .all(|[r, g, b]| neutral_peak(r, g, b, f64::from(percentage)));
+    if !neutral {
+        return;
+    }
+    let lows = low.map(|peak| peak.index as f32 / 255.0);
+    let highs = high.map(|peak| peak.index as f32 / 255.0);
+    let ranges = std::array::from_fn::<_, 3, _>(|channel| {
+        (highs[channel] - lows[channel]).max(f32::EPSILON)
+    });
+    const LUMA: [f32; 3] = [0.299, 1.0 - 0.299 - 0.114, 0.114];
+    for pixel in rgb.as_chunks_mut::<3>().0 {
+        let luma: f32 = (0..3)
+            .map(|channel| {
+                ((f32::from(pixel[channel]) / 255.0 - lows[channel]) / ranges[channel])
+                    .clamp(0.0, 1.0)
+                    * LUMA[channel]
+            })
+            .sum();
+        let value = (luma * 255.0).round().clamp(0.0, 255.0) as u8;
+        pixel.fill(value);
+    }
+    let data = rgb
+        .into_iter()
+        .map(|value| f32::from(value) / 255.0)
+        .collect();
+    *frame = Frame::new(width, height, 3, data);
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Peak {
+    index: u8,
+    mass: usize,
+}
+
+fn detect_peaks(hist: &[usize; 256], radius: usize, minimum: usize, distance: usize) -> Vec<Peak> {
+    let mut candidates: Vec<(usize, usize)> = Vec::new();
+    let mut index = 0;
+    while index < 256 {
+        let value = hist[index];
+        let mut end = index;
+        while end + 1 < 256 && hist[end + 1] == value {
+            end += 1;
+        }
+        let left = index.saturating_sub(radius);
+        let right = (end + radius).min(255);
+        let is_peak = (left..=right)
+            .filter(|&bin| bin < index || bin > end)
+            .all(|bin| hist[bin] <= value)
+            && !(index == 0 && end == 255);
+        if is_peak {
+            let peak = (index + end) / 2;
+            candidates.push((peak, prominence(hist, peak)));
+        }
+        index = end + 1;
+    }
+    candidates.retain(|&(_, height)| height >= minimum);
+    candidates.sort_by_key(|&(_, height)| std::cmp::Reverse(height));
+    let mut kept: Vec<u8> = Vec::new();
+    for (index, _) in candidates {
+        let index = index as u8;
+        if kept
+            .iter()
+            .all(|&other| usize::from(other.abs_diff(index)) >= distance)
+        {
+            kept.push(index);
+        }
+    }
+    kept.sort_unstable();
+    let count = kept.len();
+    (0..count)
+        .map(|position| {
+            let index = usize::from(kept[position]);
+            let left = if position == 0 {
+                0
+            } else {
+                (usize::from(kept[position - 1]) + index) / 2
+            };
+            let right = if position + 1 == count {
+                255
+            } else {
+                (index + usize::from(kept[position + 1])) / 2
+            };
+            Peak {
+                index: kept[position],
+                mass: hist[left..=right].iter().sum(),
+            }
+        })
+        .collect()
+}
+
+fn prominence(hist: &[usize; 256], peak: usize) -> usize {
+    let height = hist[peak];
+    let mut left = height;
+    for index in (0..peak).rev() {
+        left = left.min(hist[index]);
+        if hist[index] > height {
+            break;
+        }
+    }
+    let mut right = height;
+    for value in &hist[peak + 1..] {
+        right = right.min(*value);
+        if *value > height {
+            break;
+        }
+    }
+    let base = match peak {
+        0 => right,
+        255 => left,
+        _ => left.max(right),
+    };
+    height - base
+}
+
+fn neutral_peak(left: &Peak, mid: &Peak, right: &Peak, percentage: f64) -> bool {
+    let mean = (left.mass + mid.mass + right.mass) as f64 / 3.0;
+    if mean == 0.0 {
+        return true;
+    }
+    [left, mid, right]
+        .iter()
+        .all(|peak| (peak.mass as f64 - mean).abs() / mean < percentage)
+}
+
+/// Reference noise node. RGB uses independent beta noise per component;
+/// gray/chrome change only L or U/V in Luv, with the same threshold mask
+/// restored after the transform. The sequence is deterministic for a seed but
+/// uses Rust's RNG rather than NumPy's bit stream.
+#[allow(clippy::too_many_arguments)]
+pub fn noise(
+    frame: &mut Frame,
+    a: f32,
+    b: f32,
+    alpha: f32,
+    mode: &str,
+    th_min: u8,
+    th_max: u8,
+    seed: Option<u64>,
+) {
+    use rand::SeedableRng;
+    use rand_distr::{Beta, Distribution};
+    let mut rng = match seed {
+        Some(seed) => rand::rngs::StdRng::seed_from_u64(seed),
+        None => rand::rngs::StdRng::from_os_rng(),
+    };
+    let distribution = match Beta::new(f64::from(a.max(0.01)), f64::from(b.max(0.01))) {
+        Ok(distribution) => distribution,
+        Err(_) => return,
+    };
+    let mut beta = || ((distribution.sample(&mut rng) as f32) * 2.0 - 1.0) * alpha;
+    let original = frame.clone();
+    let low = f32::from(th_min) / 255.0;
+    let high = f32::from(th_max) / 255.0;
+    let keep: Vec<bool> = original
+        .data
+        .iter()
+        .map(|value| *value <= low || *value >= high)
+        .collect();
+    match frame.channels {
+        1 => {
+            for (index, keep) in keep.iter().enumerate() {
+                if !keep {
+                    frame.data[index] = (original.data[index] + beta()).clamp(0.0, 1.0);
+                }
+            }
+        }
+        3 | 4 => {
+            let channels = frame.channels as usize;
+            if mode == "gray" || mode == "chrome" {
+                let (mut luv, minimum, maximum) = rgb_to_luv(&frame.data, frame.pixel_count());
+                if mode == "gray" {
+                    for index in 0..frame.pixel_count() {
+                        luv[index * 3] = ((luv[index * 3] - minimum[0])
+                            / (maximum[0] - minimum[0]))
+                            .clamp(0.0, 1.0);
+                        luv[index * 3] = (luv[index * 3] + beta()).clamp(0.0, 1.0);
+                    }
+                    for index in 0..frame.pixel_count() {
+                        luv[index * 3] = luv[index * 3] * (maximum[0] - minimum[0]) + minimum[0];
+                    }
+                } else {
+                    for channel in 0..3 {
+                        for value in luv.iter_mut().skip(channel).step_by(3) {
+                            *value =
+                                (*value - minimum[channel]) / (maximum[channel] - minimum[channel]);
+                        }
+                    }
+                    for index in 0..frame.pixel_count() {
+                        for channel in 1..3 {
+                            let value = index * 3 + channel;
+                            luv[value] = (luv[value] + beta()).clamp(0.0, 1.0);
+                        }
+                    }
+                    for channel in 0..3 {
+                        for value in luv.iter_mut().skip(channel).step_by(3) {
+                            *value =
+                                *value * (maximum[channel] - minimum[channel]) + minimum[channel];
+                        }
+                    }
+                }
+                let rgb = luv_to_rgb(&luv, frame.pixel_count());
+                for pixel in 0..frame.pixel_count() {
+                    for channel in 0..channels {
+                        let index = pixel * channels + channel;
+                        frame.data[index] = if keep[index] {
+                            original.data[index]
+                        } else if channel < 3 {
+                            rgb[pixel * 3 + channel].clamp(0.0, 1.0)
+                        } else {
+                            original.data[index]
+                        };
+                    }
+                }
+            } else {
+                for pixel in 0..frame.pixel_count() {
+                    for channel in 0..channels {
+                        let index = pixel * channels + channel;
+                        if !keep[index] {
+                            frame.data[index] = (original.data[index] + beta()).clamp(0.0, 1.0);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn rgb_to_luv(data: &[f32], pixels: usize) -> (Vec<f32>, [f32; 3], [f32; 3]) {
+    let mut luv = vec![0.0; pixels * 3];
+    let mut minimum = [f32::INFINITY; 3];
+    let mut maximum = [f32::NEG_INFINITY; 3];
+    for index in 0..pixels {
+        let r = srgb_to_linear(data[index * 3].clamp(0.0, 1.0)) as f64;
+        let g = srgb_to_linear(data[index * 3 + 1].clamp(0.0, 1.0)) as f64;
+        let b = srgb_to_linear(data[index * 3 + 2].clamp(0.0, 1.0)) as f64;
+        let x = r * 0.412_456_4 + g * 0.357_576_1 + b * 0.180_437_5;
+        let y = r * 0.212_672_9 + g * 0.715_152_2 + b * 0.072_175_0;
+        let z = r * 0.019_333_9 + g * 0.119_192 + b * 0.950_304_1;
+        let denom = x + 15.0 * y + 3.0 * z;
+        let u = if denom.abs() < 1e-12 {
+            0.0
+        } else {
+            4.0 * x / denom
+        };
+        let v = if denom.abs() < 1e-12 {
+            0.0
+        } else {
+            9.0 * y / denom
+        };
+        let un = 0.200_9;
+        let vn = 0.468_3;
+        let l = if y > 0.008_856 {
+            116.0 * y.powf(1.0 / 3.0) - 16.0
+        } else {
+            903.3 * y
+        } as f32;
+        let values = [
+            l,
+            (13.0 * l as f64 * (u - un)) as f32,
+            (13.0 * l as f64 * (v - vn)) as f32,
+        ];
+        for channel in 0..3 {
+            luv[index * 3 + channel] = values[channel];
+            minimum[channel] = minimum[channel].min(values[channel]);
+            maximum[channel] = maximum[channel].max(values[channel]);
+        }
+    }
+    for channel in 0..3 {
+        if !minimum[channel].is_finite() {
+            minimum[channel] = 0.0;
+        }
+        if !maximum[channel].is_finite() {
+            maximum[channel] = 1.0;
+        }
+        if (maximum[channel] - minimum[channel]).abs() < f32::EPSILON {
+            maximum[channel] = minimum[channel] + 1.0;
+        }
+    }
+    (luv, minimum, maximum)
+}
+
+fn luv_to_rgb(data: &[f32], pixels: usize) -> Vec<f32> {
+    let mut out = vec![0.0; pixels * 3];
+    let un = 0.200_9;
+    let vn = 0.468_3;
+    for index in 0..pixels {
+        let l = f64::from(data[index * 3].max(0.0));
+        let u = f64::from(data[index * 3 + 1]) / (13.0 * l) + un;
+        let v = f64::from(data[index * 3 + 2]) / (13.0 * l) + vn;
+        let y = if l > 8.0 {
+            ((l + 16.0) / 116.0).powi(3)
+        } else {
+            l / 903.3
+        };
+        let x = y * 9.0 * u / (4.0 * v);
+        let z = y * (12.0 - 3.0 * u - 20.0 * v) / (4.0 * v);
+        let r = x * 3.240_454_2 + y * -1.537_138_5 + z * -0.498_531_4;
+        let g = x * -0.969_266 + y * 1.876_010_8 + z * 0.041_556;
+        let b = x * 0.055_643_4 + y * -0.204_025_9 + z * 1.057_225_2;
+        out[index * 3] = linear_to_srgb(r as f32).clamp(0.0, 1.0);
+        out[index * 3 + 1] = linear_to_srgb(g as f32).clamp(0.0, 1.0);
+        out[index * 3 + 2] = linear_to_srgb(b as f32).clamp(0.0, 1.0);
+    }
+    out
+}
+
+fn srgb_to_linear(value: f32) -> f32 {
+    if value <= 0.04045 {
+        value / 12.92
+    } else {
+        ((value + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb(value: f32) -> f32 {
+    if value <= 0.003_130_8 {
+        12.92 * value
+    } else {
+        1.055 * value.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+#[cfg(test)]
+mod added_tests {
+    use super::*;
+
+    #[test]
+    fn hyst_norm_stretches_a_neutral_gradient() {
+        let mut data = Vec::new();
+        for _y in 0..32u32 {
+            for x in 0..32u32 {
+                let value = (x * 8) as f32 / 255.0;
+                data.extend_from_slice(&[value, value, value]);
+            }
+        }
+        let mut frame = Frame::new(32, 32, 3, data);
+        hyst_norm(&mut frame, 0, 3, 0.5, 10, 0.22);
+        assert_eq!(frame.channels, 3);
+        let first = frame.data[0];
+        let last = frame.data[31 * 3];
+        assert!(first < last, "the gradient must keep its direction");
+        assert!(frame.data.iter().all(|value| (0.0..=1.0).contains(value)));
+    }
+
+    #[test]
+    fn noise_is_reproducible_with_a_seed() {
+        let source = Frame::new(16, 16, 1, vec![0.5; 256]);
+        let mut first = source.clone();
+        let mut second = source.clone();
+        noise(&mut first, 1.0, 1.0, 0.2, "rgb", 1, 254, Some(7));
+        noise(&mut second, 1.0, 1.0, 0.2, "rgb", 1, 254, Some(7));
+        assert_eq!(first, second);
+        assert_ne!(first, source);
+        let mut none = source.clone();
+        noise(&mut none, 1.0, 1.0, 0.0, "rgb", 1, 254, Some(7));
+        assert_eq!(none, source);
+    }
+
+    #[test]
+    fn noise_keeps_values_outside_the_thresholds() {
+        let source = Frame::new(4, 1, 1, vec![0.0, 0.002, 0.5, 1.0]);
+        let mut frame = source.clone();
+        noise(&mut frame, 1.0, 1.0, 1.0, "rgb", 1, 254, Some(1));
+        assert_eq!(frame.data[0], source.data[0]);
+        assert!(frame.data[2].is_finite());
+        assert_eq!(frame.data[3], source.data[3]);
+    }
+}

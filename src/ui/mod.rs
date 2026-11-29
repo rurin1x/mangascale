@@ -3,6 +3,7 @@
 
 mod editor;
 pub mod i18n;
+pub mod markdown;
 mod theme;
 pub use editor::run as run_editor;
 

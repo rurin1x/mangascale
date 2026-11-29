@@ -49,8 +49,10 @@ optional `requires`, and the `page`/`worker` sandbox. The rules mirror
 `src/lib/plugins/manifest.ts`, including "a worker plugin may only ask for
 `pipeline`".
 
-The Settings pane's "Check plugin…" button reads a manifest (up to 64 KiB) and
-shows the verdict and the required host, without running the code. Both unmodified
+The Plugins pane's "Check plugin…" button reads a manifest (up to 64 KiB) and
+shows the verdict and the required host without running code. "Apply plugin…"
+executes a worker manifest through the optional host and imports the returned
+config into the native editor; the run that follows uses the transformed paths. Both unmodified
 example manifests in `tests/fixtures/plugins/` pass the reader:
 
 | Example                   | Sandbox | Capabilities                     | Execution requirement |
@@ -108,10 +110,12 @@ the editor. “Apply plugin…” runs the hook on the current preset immediatel
 reference editor invokes it automatically just before a run. The native editor
 therefore applies the same transformation explicitly before the next run.
 
-Live check: the unmodified `writer-suffix.js` example logs `ready (v1.0.0)` and
-rewrites a `folder_writer` output path by appending `-sandboxed`. Running the
-batch wrote its images into the sandboxed folder and left the plain folder
-absent. This exercises `api.log`, `api.version` and `pipeline.beforeRun`; no DOM,
+Live check: the editor's Plugins pane applied the unmodified
+`writer-suffix.js` example from `examples/writer-suffix`; it logged
+`ready (v1.0.0)` and rewrote the `folder_writer` output path with
+`-sandboxed`. The following CUDA run wrote `one-out-sandboxed/one.png` at
+2000×2000 and left the plain output folder unchanged. The same check also runs
+headlessly with `node compat-host/run.mjs <manifest> <config-in> <config-out>`. This exercises `api.log`, `api.version` and `pipeline.beforeRun`; no DOM,
 Worker Web API, storage, network or node registration was used.
 
 The host is a compatibility boundary, not a hard security sandbox. Node's

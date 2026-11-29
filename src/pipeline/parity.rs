@@ -44,6 +44,54 @@ pub enum ModelRef {
     Path(PathBuf),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PsdFit {
+    Original,
+    Fit,
+    Cover,
+    Stretch,
+}
+
+impl PsdFit {
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::Original => "original",
+            Self::Fit => "fit",
+            Self::Cover => "cover",
+            Self::Stretch => "stretch",
+        }
+    }
+
+    pub fn from_wire(value: &str) -> Option<Self> {
+        Some(match value {
+            "original" => Self::Original,
+            "fit" => Self::Fit,
+            "cover" => Self::Cover,
+            "stretch" => Self::Stretch,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PsdOptions {
+    pub source_path: String,
+    pub fit: PsdFit,
+    pub enabled: bool,
+    pub delete_originals: bool,
+}
+
+impl Default for PsdOptions {
+    fn default() -> Self {
+        Self {
+            source_path: String::new(),
+            fit: PsdFit::Original,
+            enabled: false,
+            delete_originals: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum EditorNode {
     Reader {
@@ -119,6 +167,7 @@ pub enum EditorNode {
         format: OutputFormat,
         folder: bool,
         clean_before: bool,
+        psd: Option<PsdOptions>,
     },
 }
 
@@ -223,6 +272,7 @@ fn writer() -> EditorPipelineNode {
             format: OutputFormat::Png,
             folder: true,
             clean_before: false,
+            psd: None,
         },
     )
 }
@@ -342,6 +392,34 @@ impl StockPreset {
 /// Parse a reference editor/config export. Accepts both the stack shape
 /// (`{"nodes": [...]}`) and the bare config array; unknown node types are an
 /// explicit error so a newer plugin node is never silently dropped.
+fn parse_psd(value: Option<&serde_json::Value>) -> Option<PsdOptions> {
+    let mut value = value?;
+    if value.get("psd").is_some() {
+        value = value.get("psd")?;
+    }
+    let object = value.as_object()?;
+    Some(PsdOptions {
+        source_path: object
+            .get("source_path")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        fit: object
+            .get("fit")
+            .and_then(serde_json::Value::as_str)
+            .and_then(PsdFit::from_wire)
+            .unwrap_or(PsdFit::Original),
+        enabled: object
+            .get("enabled")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        delete_originals: object
+            .get("delete_originals")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+    })
+}
+
 pub fn nodes_from_json(text: &str) -> Result<Vec<EditorPipelineNode>, String> {
     let value: serde_json::Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
     let items = match &value {
@@ -448,7 +526,17 @@ pub fn nodes_from_json(text: &str) -> Result<Vec<EditorPipelineNode>, String> {
                 folder: kind == "folder_reader",
             },
             "upscale" => EditorNode::Upscale {
-                model: model("model"),
+                model: {
+                    let selected = model("model");
+                    if boolean("is_own_model").unwrap_or(false) {
+                        match selected {
+                            ModelRef::Named(name) => ModelRef::Path(PathBuf::from(name)),
+                            other => other,
+                        }
+                    } else {
+                        selected
+                    }
+                },
                 dtype: string("dtype").unwrap_or_else(|| "F32".to_string()),
                 tiler: match string("tiler").as_deref() {
                     Some("max") => Tiler::Max,
@@ -538,6 +626,7 @@ pub fn nodes_from_json(text: &str) -> Result<Vec<EditorPipelineNode>, String> {
                 },
                 folder: kind == "folder_writer",
                 clean_before: boolean("clean_before").unwrap_or(false),
+                psd: parse_psd(options.get("postprocess").or_else(|| options.get("psd"))),
             },
             other => return Err(format!("unknown node type: {other}")),
         };
@@ -549,6 +638,70 @@ pub fn nodes_from_json(text: &str) -> Result<Vec<EditorPipelineNode>, String> {
     }
     if nodes.is_empty() {
         return Err("preset has no nodes".to_string());
+    }
+    let postprocess = value
+        .get("postprocess")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let preprocess = value
+        .get("preprocess")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for entry in postprocess {
+        if entry.get("type").and_then(serde_json::Value::as_str) != Some("psd_postprocess") {
+            continue;
+        }
+        let options = entry.get("options");
+        let path = options
+            .and_then(|options| options.get("path"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let Some(mut psd) = parse_psd(options) else {
+            continue;
+        };
+        psd.enabled = true;
+        let index = nodes
+            .iter()
+            .position(|item| {
+                matches!(
+                    &item.node,
+                    EditorNode::Writer { path: Some(target), .. }
+                        if target.display().to_string() == path
+                )
+            })
+            .or_else(|| {
+                nodes
+                    .iter()
+                    .position(|item| matches!(item.node, EditorNode::Writer { .. }))
+            });
+        if let Some(index) = index
+            && let EditorNode::Writer { psd: target, .. } = &mut nodes[index].node
+        {
+            *target = Some(psd);
+        }
+    }
+    for entry in preprocess {
+        if entry.get("type").and_then(serde_json::Value::as_str) != Some("cleandir") {
+            continue;
+        }
+        let path = entry
+            .get("options")
+            .and_then(|options| options.get("path"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        for item in &mut nodes {
+            if let EditorNode::Writer {
+                path: Some(target),
+                clean_before,
+                ..
+            } = &mut item.node
+                && target.display().to_string() == path
+            {
+                *clean_before = true;
+            }
+        }
     }
     Ok(nodes)
 }
@@ -589,6 +742,10 @@ pub fn nodes_json(nodes: &[EditorPipelineNode]) -> String {
                             ModelRef::Named(name) => name.clone().into(),
                             ModelRef::Path(path) => path.display().to_string().into(),
                         },
+                    );
+                    options.insert(
+                        "is_own_model".into(),
+                        matches!(model, ModelRef::Path(_)).into(),
                     );
                     options.insert("dtype".into(), dtype.clone().into());
                     options.insert(
@@ -634,17 +791,41 @@ pub fn nodes_json(nodes: &[EditorPipelineNode]) -> String {
                     disable_auto_dot,
                 } => {
                     options.insert("halftone_mode".into(), mode.clone().into());
-                    options.insert("dot_size".into(), dot_size.clone().into());
+                    let single = mode == "gray" || mode == "hsv";
+                    let scalar_or_array = |values: Vec<serde_json::Value>| {
+                        if single {
+                            values.first().cloned().unwrap_or(serde_json::Value::Null)
+                        } else {
+                            serde_json::Value::Array(values)
+                        }
+                    };
                     options.insert(
-                        "angle".into(),
-                        serde_json::Value::Array(
-                            angle
+                        "dot_size".into(),
+                        scalar_or_array(
+                            dot_size
                                 .iter()
-                                .map(|value| serde_json::Value::from(*value as u32))
+                                .map(|value| serde_json::Value::from(*value))
                                 .collect(),
                         ),
                     );
-                    options.insert("dot_type".into(), dot_type.clone().into());
+                    options.insert(
+                        "angle".into(),
+                        scalar_or_array(
+                            angle
+                                .iter()
+                                .map(|value| serde_json::Value::from(f64::from(*value)))
+                                .collect(),
+                        ),
+                    );
+                    options.insert(
+                        "dot_type".into(),
+                        scalar_or_array(
+                            dot_type
+                                .iter()
+                                .map(|value| serde_json::Value::from(value.clone()))
+                                .collect(),
+                        ),
+                    );
                     options.insert(
                         "ssaa_scale".into(),
                         ssaa_scale
@@ -732,6 +913,7 @@ pub fn nodes_json(nodes: &[EditorPipelineNode]) -> String {
                     format,
                     folder,
                     clean_before,
+                    psd,
                 } => {
                     let _ = folder;
                     if let Some(path) = path {
@@ -745,6 +927,19 @@ pub fn nodes_json(nodes: &[EditorPipelineNode]) -> String {
                         },
                     );
                     options.insert("clean_before".into(), (*clean_before).into());
+                    if let Some(psd) = psd {
+                        options.insert(
+                            "postprocess".into(),
+                            serde_json::json!({
+                                "psd": {
+                                    "source_path": psd.source_path,
+                                    "fit": psd.fit.wire(),
+                                    "enabled": psd.enabled,
+                                    "delete_originals": psd.delete_originals,
+                                }
+                            }),
+                        );
+                    }
                 }
             }
             serde_json::json!({
@@ -758,6 +953,101 @@ pub fn nodes_json(nodes: &[EditorPipelineNode]) -> String {
         .collect();
     serde_json::to_string_pretty(&serde_json::json!({ "nodes": value }))
         .unwrap_or_else(|_| "{\"nodes\": []}".to_string())
+}
+
+/// The config exactly as the runner receives it: no editor-only name,
+/// enabled/collapsed flags, and no null optional target scale.
+pub fn config_json(nodes: &[EditorPipelineNode]) -> String {
+    let mut value: serde_json::Value = serde_json::from_str(&nodes_json(nodes))
+        .unwrap_or_else(|_| serde_json::json!({"nodes": []}));
+    let mut preprocess = Vec::new();
+    if let Some(items) = value
+        .get_mut("nodes")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for item in items {
+            let Some(object) = item.as_object_mut() else {
+                continue;
+            };
+            object.remove("name");
+            object.remove("enabled");
+            object.remove("collapsed");
+            if let Some(options) = object
+                .get_mut("options")
+                .and_then(serde_json::Value::as_object_mut)
+                && options
+                    .get("target_scale")
+                    .is_some_and(serde_json::Value::is_null)
+            {
+                options.remove("target_scale");
+            }
+            if object.get("type").and_then(serde_json::Value::as_str) == Some("upscale")
+                && let Some(model) = object
+                    .get("options")
+                    .and_then(|options| options.get("model"))
+                    .and_then(serde_json::Value::as_str)
+                && !model.contains('/')
+                && !model.contains('\\')
+            {
+                let url = if model == "2x_enhancr_da_smosr_v1" {
+                    format!("https://bucket.yor.ovh/torch_models/{model}.safetensors")
+                } else {
+                    format!("https://bucket.yor.ovh/torch_models/{model}.tar.xz")
+                };
+                let uid = nodes.iter().find_map(|node| match &node.node {
+                    EditorNode::Upscale {
+                        model: ModelRef::Named(name),
+                        ..
+                    } if name == model => Some(node.id),
+                    _ => None,
+                });
+                preprocess.push(serde_json::json!({
+                    "type": "download",
+                    "options": {"name": model, "url": url},
+                    "meta": uid.map(|uid| serde_json::json!({"parents": [uid.to_string()]})),
+                }));
+            }
+        }
+    }
+    let mut postprocess = Vec::new();
+    for item in nodes {
+        if let EditorNode::Writer {
+            path,
+            clean_before: true,
+            ..
+        } = &item.node
+            && let Some(path) = path
+        {
+            preprocess.push(serde_json::json!({
+                "type": "cleandir",
+                "options": {"path": path.display().to_string()},
+                "meta": {"parents": [item.id.to_string()]},
+            }));
+        }
+        if let EditorNode::Writer {
+            path: Some(path),
+            psd: Some(psd),
+            ..
+        } = &item.node
+            && psd.enabled
+        {
+            postprocess.push(serde_json::json!({
+                "type": "psd_postprocess",
+                "options": {
+                    "path": path.display().to_string(),
+                    "source_path": psd.source_path,
+                    "fit": psd.fit.wire(),
+                    "delete_originals": psd.delete_originals,
+                },
+                "meta": {"parents": [item.id.to_string()]},
+            }));
+        }
+    }
+    if let Some(object) = value.as_object_mut() {
+        object.insert("preprocess".into(), serde_json::Value::Array(preprocess));
+        object.insert("postprocess".into(), serde_json::Value::Array(postprocess));
+    }
+    serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{\"nodes\": []}".to_string())
 }
 
 pub struct EditorRunOutcome {
@@ -814,10 +1104,32 @@ pub fn run(
                     }]));
                 }
                 progress(super::Progress::Stage(super::Stage::Upscale));
+                let target_scale = match &item.node {
+                    EditorNode::Upscale { target_scale, .. } => *target_scale,
+                    _ => None,
+                };
+                let model_scale = backend.scale();
+                if let Some(target) = target_scale
+                    && (target <= 0.0 || target > model_scale as f32)
+                {
+                    return Err(RunError::Invalid(vec![super::Issue::UnsupportedOption {
+                        node: item.id,
+                        field: "target_scale",
+                        value: format!("{target}; this model supports up to {model_scale}"),
+                    }]));
+                }
                 let rgb = frame.to_rgb8();
                 let upscaled =
                     backend.upscale(&rgb, *tiler, *exact_tiler_size, progress, cancel)?;
                 frame = Frame::from_rgb8(&upscaled);
+                if let Some(target) = target_scale
+                    && (target - model_scale as f32).abs() > f32::EPSILON
+                {
+                    let width = ((frame.width as f32 * target / model_scale as f32) as u32).max(1);
+                    let height =
+                        ((frame.height as f32 * target / model_scale as f32) as u32).max(1);
+                    frame = ops::resize(&frame, width, height, ResizeFilter::CatmullRom);
+                }
             }
             EditorNode::Resize {
                 resize_type,
@@ -927,12 +1239,34 @@ pub fn run(
                     },
                 );
             }
-            EditorNode::HystNorm { .. } | EditorNode::Noise { .. } => {
-                return Err(RunError::Invalid(vec![super::Issue::UnsupportedOption {
-                    node: item.id,
-                    field: "node",
-                    value: item.node.kind().to_string(),
-                }]));
+            EditorNode::HystNorm {
+                blur_n,
+                window_radius,
+                min_prominence,
+                min_distance,
+                percentage,
+            } => {
+                progress(super::Progress::Stage(super::Stage::Resize));
+                effects::hyst_norm(
+                    &mut frame,
+                    *blur_n,
+                    *window_radius,
+                    *min_prominence,
+                    *min_distance,
+                    *percentage,
+                );
+            }
+            EditorNode::Noise {
+                a,
+                b,
+                alpha,
+                mode,
+                th_min,
+                th_max,
+                seed,
+            } => {
+                progress(super::Progress::Stage(super::Stage::Resize));
+                effects::noise(&mut frame, *a, *b, *alpha, mode, *th_min, *th_max, *seed);
             }
             EditorNode::Writer {
                 path,
@@ -1035,6 +1369,22 @@ pub fn run_file(
         })
         .unwrap_or("rgb");
     let frame = Frame::from_dynamic(&image, mode);
+    let upscale_nodes: Vec<&EditorPipelineNode> = nodes
+        .iter()
+        .filter(|node| matches!(node.node, EditorNode::Upscale { .. }))
+        .collect();
+    if let Some(first) = upscale_nodes.first()
+        && let EditorNode::Upscale { model, .. } = &first.node
+        && upscale_nodes.iter().any(
+            |node| matches!(&node.node, EditorNode::Upscale { model: other, .. } if other != model),
+        )
+    {
+        return Err(RunError::Invalid(vec![super::Issue::UnsupportedOption {
+            node: first.id,
+            field: "model",
+            value: "different models in one pipeline".to_string(),
+        }]));
+    }
     let model = nodes.iter().find_map(|node| match &node.node {
         EditorNode::Upscale { model, .. } => Some(model.clone()),
         _ => None,
@@ -1086,6 +1436,137 @@ mod tests {
                 assert_eq!(left.enabled, right.enabled);
             }
         }
+    }
+
+    #[test]
+    fn writer_psd_options_round_trip_through_config() {
+        let mut nodes = StockPreset::Default.nodes();
+        for node in &mut nodes {
+            if let EditorNode::Writer { path, psd, .. } = &mut node.node {
+                *path = Some(PathBuf::from("out"));
+                *psd = Some(PsdOptions {
+                    source_path: "raw".to_string(),
+                    fit: PsdFit::Cover,
+                    enabled: true,
+                    delete_originals: true,
+                });
+            }
+        }
+        let stack = nodes_json(&nodes);
+        let parsed = nodes_from_json(&stack).expect("stack parse");
+        let writer = parsed
+            .iter()
+            .find_map(|node| match &node.node {
+                EditorNode::Writer { psd, .. } => psd.clone(),
+                _ => None,
+            })
+            .expect("psd block");
+        assert_eq!(writer.fit, PsdFit::Cover);
+        assert!(writer.enabled && writer.delete_originals);
+        let config: serde_json::Value =
+            serde_json::from_str(&config_json(&nodes)).expect("config parse");
+        let entries = config["postprocess"].as_array().expect("postprocess");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["options"]["fit"], "cover");
+        let imported = nodes_from_json(&config.to_string()).expect("config import");
+        assert!(imported.iter().any(|node| matches!(
+            &node.node,
+            EditorNode::Writer { psd: Some(psd), .. } if psd.enabled && psd.fit == PsdFit::Cover
+        )));
+    }
+
+    #[test]
+    fn screentone_gray_wire_is_scalar_and_keeps_fractional_angle() {
+        let mut nodes = StockPreset::Default.nodes();
+        for node in &mut nodes {
+            if let EditorNode::Screentone { angle, .. } = &mut node.node {
+                angle[0] = 22.5;
+            }
+        }
+        let config: serde_json::Value =
+            serde_json::from_str(&config_json(&nodes)).expect("config parse");
+        let halftone = config["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["type"] == "screentone")
+            .unwrap();
+        assert!(halftone["options"]["dot_size"].is_number());
+        assert_eq!(halftone["options"]["angle"], 22.5);
+    }
+
+    #[test]
+    fn config_json_drops_editor_only_fields() {
+        let nodes = StockPreset::Default.nodes();
+        let config: serde_json::Value =
+            serde_json::from_str(&config_json(&nodes)).expect("config json");
+        let first = &config["nodes"][0];
+        assert_eq!(first["type"], "folder_reader");
+        assert!(first.get("name").is_none());
+        assert!(first.get("enabled").is_none());
+        assert!(first.get("collapsed").is_none());
+        let upscale = config["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["type"] == "upscale")
+            .unwrap();
+        assert!(upscale["options"].get("target_scale").is_none());
+        assert_eq!(config["preprocess"][0]["type"], "download");
+        assert_eq!(
+            config["preprocess"][0]["options"]["name"],
+            "4x_dwtp_ds_moesr_v2"
+        );
+        assert_eq!(config["postprocess"].as_array().unwrap().len(), 0);
+    }
+
+    struct FourXBackend;
+    impl crate::pipeline::UpscaleBackend for FourXBackend {
+        fn device_label(&self) -> &str {
+            "test"
+        }
+        fn scale(&self) -> u32 {
+            4
+        }
+        fn upscale(
+            &mut self,
+            input: &image::RgbImage,
+            _: crate::pipeline::Tiler,
+            _: u32,
+            _: crate::pipeline::ProgressFn<'_>,
+            _: &AtomicBool,
+        ) -> Result<image::RgbImage, RunError> {
+            Ok(image::imageops::resize(
+                input,
+                input.width() * 4,
+                input.height() * 4,
+                image::imageops::FilterType::Nearest,
+            ))
+        }
+    }
+
+    #[test]
+    fn target_scale_downscales_the_model_output() {
+        let source = Frame::new(4, 4, 3, vec![0.5; 4 * 4 * 3]);
+        let path =
+            std::env::temp_dir().join(format!("mangascale-target-{}.png", std::process::id()));
+        let nodes = nodes_from_json(&format!(
+            r#"{{"nodes":[{{"type":"upscale","options":{{"model":"x","dtype":"F32","tiler":"exact","exact_tiler_size":64,"target_scale":2,"allow_cpu_upscale":false}}}},{{"type":"file_writer","options":{{"path":{path:?}}}}}]}}"#,
+            path = path.display().to_string()
+        ))
+        .unwrap();
+        let cancel = AtomicBool::new(false);
+        let outcome = run(
+            &nodes,
+            &source,
+            &mut FourXBackend,
+            &mut |_| {},
+            &cancel,
+            true,
+        )
+        .unwrap();
+        assert_eq!((outcome.width, outcome.height), (8, 8));
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
