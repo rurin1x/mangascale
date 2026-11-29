@@ -20,13 +20,14 @@ pub const PLUGIN_API: u32 = 2;
 /// Manifest bytes the reference reader accepts.
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Sandbox {
     Page,
     Worker,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct PluginManifest {
     pub id: String,
     pub name: String,
@@ -38,6 +39,7 @@ pub struct PluginManifest {
     pub integrity: Option<String>,
     pub caps: Vec<String>,
     pub sandbox: Sandbox,
+    #[serde(default)]
     pub requires: BTreeMap<String, String>,
 }
 

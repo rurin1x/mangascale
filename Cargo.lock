@@ -3115,6 +3115,7 @@ dependencies = [
 name = "mangascale"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "fast_image_resize",
  "gpui",
  "image",
@@ -3126,6 +3127,7 @@ dependencies = [
  "rmp-serde",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "windows-sys 0.59.0",
  "zip",
 ]
