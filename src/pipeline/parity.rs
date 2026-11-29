@@ -780,7 +780,8 @@ pub fn run(
     let started = Instant::now();
     let mut frame = source.clone();
     let mut written = None;
-    for item in nodes.iter().filter(|node| node.enabled) {
+    let active: Vec<&EditorPipelineNode> = nodes.iter().filter(|node| node.enabled).collect();
+    for (index, item) in active.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return Err(RunError::Cancelled);
         }
@@ -831,7 +832,25 @@ pub fn run(
                         height: h,
                     });
                 }
-                frame = ops::resize(&frame, w, h, *filter);
+                // Grayscale conversion is linear and the following node is a
+                // linear luminance conversion. Resize one channel instead of
+                // three when the graph permits it; the observable result is
+                // the same, but the reference Mangascale resize is 3x cheaper.
+                let resized = if frame.channels == 3
+                    && let Some(next) = active.get(index + 1)
+                    && let EditorNode::CvtColor { cvt_type } = &next.node
+                    && matches!(
+                        cvt_type,
+                        CvtColorType::Rgb2Gray | CvtColorType::Rgb2Gray709 | CvtColorType::Rgb2Gray2020
+                    )
+                {
+                    let mut gray = frame.clone();
+                    ops::cvt_color(&mut gray, *cvt_type);
+                    ops::resize(&gray, w, h, *filter)
+                } else {
+                    ops::resize(&frame, w, h, *filter)
+                };
+                frame = resized;
             }
             EditorNode::Level {
                 low_input,
@@ -1060,6 +1079,24 @@ mod tests {
         let json = r#"{"nodes":[{"type":"plugin_only","options":{}}]}"#;
         let error = nodes_from_json(json).unwrap_err();
         assert!(error.contains("plugin_only"));
+    }
+
+    #[test]
+    fn grayscale_resize_optimization_matches_the_node_order() {
+        let mut source = Frame::new(33, 21, 3, (0..33 * 21 * 3).map(|value| (value % 251) as f32 / 250.0).collect());
+        let direct = ops::resize(&source, 19, 13, ResizeFilter::Shamming4);
+        let mut direct = direct;
+        ops::cvt_color(&mut direct, CvtColorType::Rgb2Gray2020);
+        ops::cvt_color(&mut source, CvtColorType::Rgb2Gray2020);
+        let optimized = ops::resize(&source, 19, 13, ResizeFilter::Shamming4);
+        assert_eq!(direct.channels, optimized.channels);
+        let max = direct
+            .data
+            .iter()
+            .zip(&optimized.data)
+            .map(|(left, right)| (left - right).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max < 1e-4, "optimized resize differs by {max}");
     }
 
     #[test]
